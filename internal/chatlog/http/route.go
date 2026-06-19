@@ -28,6 +28,7 @@ import (
 	chatwechat "github.com/sjzar/chatlog/internal/chatlog/wechat"
 	"github.com/sjzar/chatlog/internal/errors"
 	"github.com/sjzar/chatlog/internal/model"
+	"github.com/sjzar/chatlog/internal/wechatdb/wcdbapi"
 	"github.com/sjzar/chatlog/pkg/util"
 	"github.com/sjzar/chatlog/pkg/util/dat2img"
 	"github.com/sjzar/chatlog/pkg/util/silk"
@@ -37,6 +38,14 @@ import (
 //
 //go:embed static
 var EFS embed.FS
+
+const (
+	dashboardSummaryRawMessageLimit = 100
+	dashboardSummaryDailyLimit      = 14
+	dashboardSummaryTopicLimit      = 12
+	dashboardSummaryMentionLimit    = 8
+	dashboardSummaryPromptVersion   = "dashboard-summary-v1"
+)
 
 var (
 	semanticWechatUsernamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{5,}$`)
@@ -76,12 +85,22 @@ func (s *Service) initBaseRouter() {
 	s.router.GET("/api/v1/hook/hermes/qq", s.handleHookHermesQQGet)
 	s.router.POST("/api/v1/hook/hermes/qq", s.handleHookHermesQQSet)
 	s.router.GET("/api/v1/hook/stream", s.handleHookStream)
+	s.router.GET("/api/v1/tasks", s.handleTaskCenterStatus)
+	s.router.GET("/api/v1/db/observability", s.handleDatabaseObservability)
+	s.router.POST("/api/v1/db/observability/clear", s.handleDatabaseObservabilityClear)
+	s.router.GET("/api/v1/cache/status", s.handleCacheStatus)
+	s.router.POST("/api/v1/cache/manage/clear", s.handleCacheManageClear)
+	s.router.POST("/api/v1/cache/comparison/jobs/clear", s.handleDashboardComparisonJobsClear)
 	s.router.GET("/api/v1/semantic/config", s.handleSemanticConfigGet)
 	s.router.POST("/api/v1/semantic/config", s.handleSemanticConfigSet)
 	s.router.POST("/api/v1/semantic/test", s.handleSemanticTest)
+	s.router.POST("/api/v1/semantic/test/:target", s.handleSemanticTestCapability)
+	s.router.GET("/api/v1/semantic/ollama/health", s.handleSemanticOllamaHealth)
 	s.router.GET("/api/v1/semantic/index/status", s.handleSemanticIndexStatus)
 	s.router.GET("/api/v1/semantic/index/preview", s.handleSemanticIndexPreview)
 	s.router.POST("/api/v1/semantic/qa/stream", s.handleSemanticQAStream)
+	s.router.POST("/api/v1/dashboard/summary/jobs/clear", s.handleDashboardSummaryJobsClear)
+	s.router.GET("/api/v1/dashboard/summary/jobs/:job_id/stream", s.handleDashboardSummaryJobStream)
 	s.router.POST("/api/v1/graph/ingest/message", s.handleGraphIngestMessage)
 	s.router.POST("/api/v1/graph/ingest/business", s.handleGraphIngestBusiness)
 	s.router.POST("/api/v1/graph/ingest/event", s.handleGraphIngestEvent)
@@ -138,12 +157,602 @@ func (s *Service) initAPIRouter() {
 		api.POST("/semantic/qa", s.handleSemanticQA)
 		api.GET("/semantic/topics", s.handleSemanticTopics)
 		api.GET("/semantic/profiles", s.handleSemanticProfiles)
+		api.GET("/dashboard/overview", s.handleDashboardOverview)
 		api.GET("/dashboard/trend", s.handleDashboardTrend)
+		api.POST("/dashboard/summary/jobs", s.handleDashboardSummaryJobCreate)
+		api.GET("/dashboard/summary/jobs/:job_id", s.handleDashboardSummaryJobGet)
 	}
 }
 
 func (s *Service) handlePing(c *gin.Context) {
 	writeByFormat(c, gin.H{"pong": true}, c.Query("format"))
+}
+
+func (s *Service) handleTaskCenterStatus(c *gin.Context) {
+	writeByFormat(c, s.buildTaskCenterStatus(), c.Query("format"))
+}
+
+func (s *Service) handleDatabaseObservability(c *gin.Context) {
+	if s == nil || s.db == nil {
+		writeByFormat(c, gin.H{"ok": false, "error": "database service unavailable"}, c.Query("format"))
+		return
+	}
+	writeByFormat(c, gin.H{"ok": true, "observability": s.db.QueryObservability()}, c.Query("format"))
+}
+
+func (s *Service) handleDatabaseObservabilityClear(c *gin.Context) {
+	if s == nil || s.db == nil {
+		writeByFormat(c, gin.H{"ok": false, "error": "database service unavailable"}, c.Query("format"))
+		return
+	}
+	deleted := s.db.ClearQueryObservability()
+	writeByFormat(c, gin.H{
+		"ok": true,
+		"result": gin.H{
+			"scope":   "database_observability",
+			"deleted": deleted,
+		},
+	}, c.Query("format"))
+}
+
+func (s *Service) handleCacheStatus(c *gin.Context) {
+	writeByFormat(c, gin.H{"ok": true, "status": s.CacheGovernanceStatus()}, c.Query("format"))
+}
+
+func (s *Service) handleCacheManageClear(c *gin.Context) {
+	var req struct {
+		Scope string `json:"scope"`
+		Model string `json:"model"`
+	}
+	if c.Request != nil && c.Request.ContentLength != 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	scope := firstNonEmpty(c.Query("scope"), req.Scope, "all")
+	model := firstNonEmpty(c.Query("model"), req.Model)
+	result, err := s.ClearManagedCache(scope, model)
+	if err != nil {
+		errors.Err(c, err)
+		return
+	}
+	writeByFormat(c, gin.H{"ok": true, "result": result}, c.Query("format"))
+}
+
+func (s *Service) buildTaskCenterStatus() gin.H {
+	tasks := make([]gin.H, 0, 7)
+	now := time.Now().Format(time.RFC3339)
+
+	if s.semantic == nil {
+		tasks = append(tasks, taskCenterItem("semantic-index", "semantic_index", "语义索引构建", "unavailable", 0, "语义管理器不可用", "semantic manager unavailable", now, nil, semanticTaskCenterActions()))
+	} else {
+		st := s.semantic.Status()
+		status := "idle"
+		message := fmt.Sprintf("已索引会话 %d / %d，Chunk %d", st.IndexedTalkers, st.KnownTalkers, st.ChunkCount)
+		errText := ""
+		switch {
+		case st.Running:
+			status = "running"
+			message = fmt.Sprintf("处理中 %d / %d，当前 %s", st.Processed+st.Failed, st.Total, strings.TrimSpace(st.CurrentTalker))
+		case st.Paused:
+			status = "paused"
+		case strings.TrimSpace(st.LastError) != "":
+			status = "failed"
+			errText = st.LastError
+		}
+		tasks = append(tasks, taskCenterItem("semantic-index", "semantic_index", "语义索引构建", status, st.ProgressPct, message, errText, firstNonEmpty(st.UpdatedAt, now), st, semanticTaskCenterActions()))
+	}
+
+	if s.graph == nil {
+		tasks = append(tasks, taskCenterItem("temporal-graph", "temporal_graph", "知识图谱构建", "unavailable", 0, "图谱管理器不可用", "temporal graph manager unavailable", now, nil, graphTaskCenterActions()))
+	} else {
+		st := s.graph.Status()
+		status := "idle"
+		message := fmt.Sprintf("实体 %d，关系 %d，待处理 %d", st.EntityCount, st.RelationCount, st.Pending)
+		errText := ""
+		switch {
+		case st.Running || st.EnqueueRunning:
+			status = "running"
+			message = fmt.Sprintf("处理中 %d / %d，待处理 %d", st.Processed+st.Failed, st.SourceCount, st.Pending)
+		case st.Paused:
+			status = "paused"
+		case strings.TrimSpace(st.LastError) != "":
+			status = "failed"
+			errText = st.LastError
+		}
+		tasks = append(tasks, taskCenterItem("temporal-graph", "temporal_graph", "知识图谱构建", status, st.ProgressPct, message, errText, firstNonEmpty(st.LastUpdatedAt, now), st, graphTaskCenterActions()))
+	}
+
+	tasks = append(tasks, s.dashboardSummaryTaskCenterItem(now))
+	tasks = append(tasks, s.analyticsCacheTaskCenterItem(now))
+	tasks = append(tasks, s.cacheGovernanceTaskCenterItem(now))
+	tasks = append(tasks, s.comparisonCacheTaskCenterItem(now))
+	tasks = append(tasks, s.databaseObservabilityTaskCenterItem(now))
+
+	return gin.H{
+		"ok":         true,
+		"updated_at": now,
+		"count":      len(tasks),
+		"summary":    taskCenterStatusSummary(tasks),
+		"groups":     taskCenterGroups(tasks),
+		"tasks":      tasks,
+	}
+}
+
+func semanticTaskCenterActions() []gin.H {
+	return []gin.H{
+		taskCenterAction("查看状态", "GET", "/api/v1/semantic/index/status?format=json", "view", false, false, false),
+		taskCenterAction("重建", "POST", "/api/v1/semantic/index/rebuild?format=json", "retry", true, false, true),
+		taskCenterAction("删除向量索引", "POST", "/api/v1/semantic/index/clear?format=json", "clear", true, true, true),
+		taskCenterAction("暂停", "POST", "/api/v1/semantic/index/pause?format=json", "control", false, false, true),
+		taskCenterAction("恢复", "POST", "/api/v1/semantic/index/resume?format=json", "control", false, false, true),
+	}
+}
+
+func graphTaskCenterActions() []gin.H {
+	return []gin.H{
+		taskCenterAction("查看状态", "GET", "/api/v1/graph/status?format=json", "view", false, false, false),
+		taskCenterAction("重建", "POST", "/api/v1/graph/rebuild?format=json", "retry", true, false, true),
+		taskCenterActionWithBody("清空图谱并重建", "POST", "/api/v1/graph/rebuild?format=json", "clear", true, true, true, gin.H{"reset": true}),
+		taskCenterAction("暂停", "POST", "/api/v1/graph/pause?format=json", "control", false, false, true),
+		taskCenterAction("恢复", "POST", "/api/v1/graph/resume?format=json", "control", false, false, true),
+	}
+}
+
+func taskCenterAction(label, method, url, typ string, confirm, danger, refreshAfter bool) gin.H {
+	return taskCenterActionWithBody(label, method, url, typ, confirm, danger, refreshAfter, nil)
+}
+
+func taskCenterActionWithBody(label, method, url, typ string, confirm, danger, refreshAfter bool, body gin.H) gin.H {
+	action := gin.H{
+		"label":         strings.TrimSpace(label),
+		"method":        strings.ToUpper(strings.TrimSpace(method)),
+		"url":           strings.TrimSpace(url),
+		"type":          strings.TrimSpace(typ),
+		"confirm":       confirm,
+		"danger":        danger,
+		"refresh_after": refreshAfter,
+	}
+	if len(body) > 0 {
+		action["body"] = body
+	}
+	return action
+}
+
+func taskCenterNavAction(label, targetTab string) gin.H {
+	return gin.H{
+		"label":      strings.TrimSpace(label),
+		"type":       "nav",
+		"target_tab": strings.TrimSpace(targetTab),
+	}
+}
+
+func taskCenterItem(id, typ, title, status string, progress float64, message, errText, updatedAt string, details any, actions []gin.H) gin.H {
+	if progress < 0 {
+		progress = 0
+	}
+	if progress > 100 {
+		progress = 100
+	}
+	group, groupLabel, groupOrder := taskCenterGroup(typ)
+	statusKey := taskCenterGroupStatusKey(status)
+	return gin.H{
+		"id":              id,
+		"type":            typ,
+		"group":           group,
+		"group_label":     groupLabel,
+		"group_order":     groupOrder,
+		"title":           title,
+		"status":          status,
+		"status_key":      statusKey,
+		"needs_attention": statusKey != "ready",
+		"progress":        progress,
+		"message":         strings.TrimSpace(message),
+		"error":           strings.TrimSpace(errText),
+		"failure_reason":  taskCenterFailureReason(errText, details),
+		"primary_action":  taskCenterPrimaryAction(actions),
+		"updated_at":      updatedAt,
+		"details":         details,
+		"actions":         actions,
+	}
+}
+
+func taskCenterPrimaryAction(actions []gin.H) gin.H {
+	if len(actions) == 0 {
+		return nil
+	}
+	for _, wantType := range []string{"retry", "view", "refresh", "clear", "nav", "control"} {
+		for _, action := range actions {
+			if strings.EqualFold(asStringFromGinH(action, "type"), wantType) {
+				return action
+			}
+		}
+	}
+	return actions[0]
+}
+
+func taskCenterFailureReason(errText string, details any) string {
+	if reason := strings.TrimSpace(errText); reason != "" {
+		return reason
+	}
+	data := taskCenterDetailsMap(details)
+	if len(data) == 0 {
+		return ""
+	}
+	for _, key := range []string{"last_error", "persistent_error"} {
+		if reason := strings.TrimSpace(fmt.Sprint(data[key])); reason != "" && reason != "<nil>" {
+			return reason
+		}
+	}
+	if lastFailed, ok := data["last_failed"].(gin.H); ok {
+		if reason := asStringFromGinH(lastFailed, "message"); reason != "" {
+			return reason
+		}
+	}
+	if lastFailed, ok := data["last_failed"].(map[string]any); ok {
+		if reason := strings.TrimSpace(fmt.Sprint(lastFailed["message"])); reason != "" && reason != "<nil>" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func taskCenterDetailsMap(details any) map[string]any {
+	switch v := details.(type) {
+	case gin.H:
+		return v
+	case map[string]any:
+		return v
+	default:
+		return nil
+	}
+}
+
+func taskCenterGroups(tasks []gin.H) []gin.H {
+	groups := map[string]gin.H{}
+	for _, task := range tasks {
+		group := asStringFromGinH(task, "group")
+		label := asStringFromGinH(task, "group_label")
+		order := intFromGinH(task, "group_order")
+		if group == "" {
+			group, label, order = taskCenterGroup(asStringFromGinH(task, "type"))
+		}
+		item := groups[group]
+		if item == nil {
+			item = gin.H{
+				"id":              group,
+				"label":           label,
+				"order":           order,
+				"count":           0,
+				"attention_count": 0,
+				"actions":         taskCenterGroupActions(group),
+			}
+			groups[group] = item
+		}
+		item["count"] = intFromGinH(item, "count") + 1
+		if taskCenterNeedsAttentionFromTask(task) {
+			item["attention_count"] = intFromGinH(item, "attention_count") + 1
+		}
+	}
+	out := make([]gin.H, 0, len(groups))
+	for _, group := range groups {
+		out = append(out, group)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		oi, oj := intFromGinH(out[i], "order"), intFromGinH(out[j], "order")
+		if oi != oj {
+			return oi < oj
+		}
+		return asStringFromGinH(out[i], "label") < asStringFromGinH(out[j], "label")
+	})
+	return out
+}
+
+func taskCenterStatusSummary(tasks []gin.H) gin.H {
+	summary := gin.H{
+		"all":         len(tasks),
+		"attention":   0,
+		"running":     0,
+		"failed":      0,
+		"ready":       0,
+		"unavailable": 0,
+	}
+	for _, task := range tasks {
+		key := taskCenterStatusKeyFromTask(task)
+		switch key {
+		case "running":
+			summary["running"] = intFromGinH(summary, "running") + 1
+		case "failed":
+			summary["failed"] = intFromGinH(summary, "failed") + 1
+		case "ready":
+			summary["ready"] = intFromGinH(summary, "ready") + 1
+		case "unavailable":
+			summary["unavailable"] = intFromGinH(summary, "unavailable") + 1
+		}
+		if key == "attention" || taskCenterNeedsAttentionFromTask(task) {
+			summary["attention"] = intFromGinH(summary, "attention") + 1
+		}
+	}
+	return summary
+}
+
+func taskCenterStatusKeyFromTask(task gin.H) string {
+	if key := asStringFromGinH(task, "status_key"); key != "" {
+		return key
+	}
+	return taskCenterGroupStatusKey(asStringFromGinH(task, "status"))
+}
+
+func taskCenterNeedsAttentionFromTask(task gin.H) bool {
+	if task == nil {
+		return true
+	}
+	if value, ok := task["needs_attention"].(bool); ok {
+		return value
+	}
+	return taskCenterStatusKeyFromTask(task) != "ready"
+}
+
+func taskCenterGroupActions(group string) []gin.H {
+	actions := []gin.H{
+		taskCenterAction("刷新", "GET", "/api/v1/tasks?format=json", "refresh", false, false, false),
+	}
+	switch group {
+	case "ai":
+		actions = append(actions, taskCenterNavAction("模型设置", "settings"))
+	case "cache":
+		actions = append(actions, taskCenterNavAction("缓存治理", "settings"))
+	case "observability":
+		actions = append(actions, taskCenterAction("观测详情", "GET", "/api/v1/db/observability?format=json", "view", false, false, false))
+	}
+	return actions
+}
+
+func taskCenterGroupStatusKey(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "queued":
+		return "running"
+	case "failed", "paused":
+		return "failed"
+	case "unavailable":
+		return "unavailable"
+	case "ready", "completed", "cached", "idle":
+		return "ready"
+	default:
+		return "attention"
+	}
+}
+
+func taskCenterGroup(typ string) (string, string, int) {
+	switch typ {
+	case "semantic_index", "temporal_graph", "dashboard_summary":
+		return "ai", "AI 任务", 10
+	case "analytics_cache", "cache_governance", "comparison_cache":
+		return "cache", "缓存任务", 20
+	case "database_observability":
+		return "observability", "数据库观测", 30
+	default:
+		return "system", "系统任务", 90
+	}
+}
+
+func (s *Service) dashboardSummaryTaskCenterItem(now string) gin.H {
+	counts := map[string]int{}
+	recent := make([]gin.H, 0, 5)
+	var lastFailed gin.H
+	s.summaryJobsMu.Lock()
+	s.cleanupDashboardSummaryJobsLocked(time.Now())
+	jobs := make([]*dashboardSummaryJob, 0, len(s.summaryJobs))
+	for _, job := range s.summaryJobs {
+		if job != nil {
+			jobs = append(jobs, job)
+		}
+	}
+	s.summaryJobsMu.Unlock()
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].UpdatedAt.After(jobs[j].UpdatedAt) })
+	for i, job := range jobs {
+		counts[job.Status]++
+		if lastFailed == nil && job.Status == dashboardSummaryStatusFailed {
+			lastFailed = dashboardSummaryFailureDetail(job)
+		}
+		if i >= 5 {
+			continue
+		}
+		recent = append(recent, gin.H{
+			"job_id":      job.ID,
+			"status":      job.Status,
+			"summary":     strings.TrimSpace(job.Summary),
+			"message":     dashboardSummaryJobErrorMessage(job),
+			"updated_at":  job.UpdatedAt.Format(time.RFC3339),
+			"diagnostics": cloneStatsPayload(job.Diagnostics),
+		})
+	}
+	s.summaryCacheMu.RLock()
+	summaryCacheCount := len(s.summaryCache)
+	s.summaryCacheMu.RUnlock()
+	status := "idle"
+	message := fmt.Sprintf("摘要任务 %d 个，缓存 %d 条", len(jobs), summaryCacheCount)
+	errText := ""
+	if lastFailed != nil {
+		errText = asStringFromGinH(lastFailed, "message")
+	}
+	if counts[dashboardSummaryStatusQueued]+counts[dashboardSummaryStatusRunning] > 0 {
+		status = "running"
+		message = fmt.Sprintf("运行中 %d，已完成 %d，失败 %d", counts[dashboardSummaryStatusQueued]+counts[dashboardSummaryStatusRunning], counts[dashboardSummaryStatusCompleted]+counts[dashboardSummaryStatusCached], counts[dashboardSummaryStatusFailed])
+	} else if counts[dashboardSummaryStatusFailed] > 0 {
+		status = "failed"
+	}
+	details := gin.H{"counts": counts, "recent": recent}
+	if lastFailed != nil {
+		details["last_failed"] = lastFailed
+	}
+	return taskCenterItem("dashboard-summary", "dashboard_summary", "首页热点摘要", status, 0, message, errText, now, details, []gin.H{
+		taskCenterAction("重新生成首页摘要", "POST", "/api/v1/dashboard/summary/jobs?format=json&refresh=1", "retry", false, false, true),
+		taskCenterAction("清理摘要任务记录", "POST", "/api/v1/dashboard/summary/jobs/clear?format=json", "clear", true, false, true),
+	})
+}
+
+func (s *Service) handleDashboardSummaryJobsClear(c *gin.Context) {
+	deleted := s.clearDashboardSummaryJobHistory()
+	writeByFormat(c, gin.H{
+		"ok": true,
+		"result": gin.H{
+			"scope":   "dashboard_summary_jobs",
+			"deleted": deleted,
+		},
+	}, c.Query("format"))
+}
+
+func dashboardSummaryFailureDetail(job *dashboardSummaryJob) gin.H {
+	if job == nil {
+		return nil
+	}
+	return gin.H{
+		"job_id":      job.ID,
+		"status":      job.Status,
+		"message":     dashboardSummaryJobErrorMessage(job),
+		"kind":        strings.TrimSpace(job.SummaryErrorKind),
+		"updated_at":  job.UpdatedAt.Format(time.RFC3339),
+		"diagnostics": cloneStatsPayload(job.Diagnostics),
+	}
+}
+
+func dashboardSummaryJobErrorMessage(job *dashboardSummaryJob) string {
+	if job == nil {
+		return ""
+	}
+	if msg := strings.TrimSpace(job.SummaryErrorMessage); msg != "" {
+		return msg
+	}
+	if strings.TrimSpace(job.SummaryError) != "" {
+		return dashboardSummaryErrorMessage(assertErrorString(job.SummaryError))
+	}
+	return ""
+}
+
+func asStringFromGinH(data gin.H, key string) string {
+	if data == nil {
+		return ""
+	}
+	if s, ok := data[key].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprint(data[key]))
+}
+
+func intFromGinH(data gin.H, key string) int {
+	if data == nil {
+		return 0
+	}
+	switch v := data[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case float32:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func (s *Service) analyticsCacheTaskCenterItem(now string) gin.H {
+	s.statsCacheMu.RLock()
+	statsCacheCount := len(s.statsCache)
+	s.statsCacheMu.RUnlock()
+	s.summaryCacheMu.RLock()
+	summaryCacheCount := len(s.summaryCache)
+	s.summaryCacheMu.RUnlock()
+	status := "ready"
+	message := fmt.Sprintf("内存统计缓存 %d 条，摘要缓存 %d 条", statsCacheCount, summaryCacheCount)
+	details := gin.H{
+		"memory_stats_cache_count":   statsCacheCount,
+		"memory_summary_cache_count": summaryCacheCount,
+		"persistent_enabled":         s.analyticsCache != nil,
+	}
+	if s.analyticsCache == nil {
+		status = "unavailable"
+		message = "持久统计缓存不可用"
+	} else {
+		details["path"] = s.analyticsCache.path
+	}
+	return taskCenterItem("analytics-cache", "analytics_cache", "统计缓存", status, 0, message, "", now, details, []gin.H{
+		taskCenterAction("清理媒体缓存", "POST", "/api/v1/cache/clear?format=json", "clear", true, true, true),
+	})
+}
+
+func (s *Service) comparisonCacheTaskCenterItem(now string) gin.H {
+	s.dashboardComparisonJobsMu.Lock()
+	running := len(s.dashboardComparisonJobs)
+	s.dashboardComparisonJobsMu.Unlock()
+	status := "idle"
+	if running > 0 {
+		status = "running"
+	}
+	return taskCenterItem("comparison-cache", "comparison_cache", "时间窗对比缓存", status, 0, fmt.Sprintf("后台对比任务 %d 个", running), "", now, gin.H{"running": running}, []gin.H{
+		taskCenterAction("刷新任务中心", "GET", "/api/v1/tasks?format=json", "refresh", false, false, false),
+		taskCenterAction("清理对比任务记录", "POST", "/api/v1/cache/comparison/jobs/clear?format=json", "clear", true, true, true),
+	})
+}
+
+func (s *Service) handleDashboardComparisonJobsClear(c *gin.Context) {
+	deleted := s.clearDashboardComparisonJobs()
+	writeByFormat(c, gin.H{
+		"ok": true,
+		"result": gin.H{
+			"scope":   "comparison_jobs",
+			"deleted": deleted,
+		},
+	}, c.Query("format"))
+}
+
+func (s *Service) clearDashboardComparisonJobs() int {
+	if s == nil {
+		return 0
+	}
+	s.dashboardComparisonJobsMu.Lock()
+	defer s.dashboardComparisonJobsMu.Unlock()
+	deleted := len(s.dashboardComparisonJobs)
+	s.dashboardComparisonJobs = map[string]struct{}{}
+	return deleted
+}
+
+func (s *Service) databaseObservabilityTaskCenterItem(now string) gin.H {
+	actions := []gin.H{
+		taskCenterAction("查看观测详情", "GET", "/api/v1/db/observability?format=json", "view", false, false, false),
+		taskCenterAction("清理观测记录", "POST", "/api/v1/db/observability/clear?format=json", "clear", true, false, true),
+	}
+	if s == nil || s.db == nil {
+		return taskCenterItem("database-observability", "database_observability", "数据库读取观测", "unavailable", 0, "数据库服务不可用", "database service unavailable", now, nil, actions)
+	}
+	snap := s.db.QueryObservability()
+	status := "ready"
+	message := fmt.Sprintf("最近 %d 次读库，慢查询 %d 次，阈值 %dms", len(snap.Recent), snap.SlowCount, snap.SlowThresholdMS)
+	errText := ""
+	if snap.SlowCount > 0 {
+		if len(snap.Slow) > 0 {
+			last := snap.Slow[0]
+			message = fmt.Sprintf("最近慢查询: %s · %dms · 扫描 %d 条", firstNonEmpty(last.Operation, "unknown"), last.DurationMS, last.ScannedMessages)
+			errText = last.Error
+			if strings.TrimSpace(errText) != "" {
+				status = "failed"
+			}
+		}
+	}
+	return taskCenterItem("database-observability", "database_observability", "数据库读取观测", status, 0, message, errText, now, snap, actions)
+}
+
+type assertErrorString string
+
+func (e assertErrorString) Error() string { return string(e) }
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (s *Service) handleHookConfigGet(c *gin.Context) {
@@ -238,32 +847,37 @@ func (s *Service) handleHookConfigSet(c *gin.Context) {
 }
 
 type semanticConfigReq struct {
-	Enabled             bool    `json:"enabled"`
-	APIKey              string  `json:"api_key"`
-	BaseURL             string  `json:"base_url"`
-	OllamaBaseURL       string  `json:"ollama_base_url"`
-	DeepSeekAPIKey      string  `json:"deepseek_api_key"`
-	DeepSeekBaseURL     string  `json:"deepseek_base_url"`
-	EmbeddingProvider   string  `json:"embedding_provider"`
-	RerankProvider      string  `json:"rerank_provider"`
-	ChatProvider        string  `json:"chat_provider"`
-	EmbeddingModel      string  `json:"embedding_model"`
-	RerankModel         string  `json:"rerank_model"`
-	ChatModel           string  `json:"chat_model"`
-	ChatThinking        bool    `json:"chat_thinking"`
-	ChatMaxTokens       int     `json:"chat_max_tokens"`
-	ChatTemperature     float64 `json:"chat_temperature"`
-	EmbeddingDimension  int     `json:"embedding_dimension"`
-	EnableRerank        bool    `json:"enable_rerank"`
-	EnableQA            bool    `json:"enable_qa"`
-	EnableTopics        bool    `json:"enable_topics"`
-	EnableProfiles      bool    `json:"enable_profiles"`
-	EnableLLMChunk      bool    `json:"enable_llm_chunk"`
-	RealtimeIndex       bool    `json:"realtime_index"`
-	IndexWorkers        int     `json:"index_workers"`
-	RecallK             int     `json:"recall_k"`
-	TopN                int     `json:"top_n"`
-	SimilarityThreshold float64 `json:"similarity_threshold"`
+	Enabled               bool    `json:"enabled"`
+	APIKey                string  `json:"api_key"`
+	BaseURL               string  `json:"base_url"`
+	OllamaBaseURL         string  `json:"ollama_base_url"`
+	DeepSeekAPIKey        string  `json:"deepseek_api_key"`
+	DeepSeekBaseURL       string  `json:"deepseek_base_url"`
+	CustomChatAPIKey      string  `json:"custom_chat_api_key"`
+	CustomChatBaseURL     string  `json:"custom_chat_base_url"`
+	EmbeddingProvider     string  `json:"embedding_provider"`
+	RerankProvider        string  `json:"rerank_provider"`
+	ChatProvider          string  `json:"chat_provider"`
+	EmbeddingModel        string  `json:"embedding_model"`
+	RerankModel           string  `json:"rerank_model"`
+	ChatModel             string  `json:"chat_model"`
+	ChatThinking          bool    `json:"chat_thinking"`
+	ChatMaxTokens         int     `json:"chat_max_tokens"`
+	ChatTemperature       float64 `json:"chat_temperature"`
+	EmbeddingDimension    int     `json:"embedding_dimension"`
+	EnableRerank          bool    `json:"enable_rerank"`
+	EnableQA              bool    `json:"enable_qa"`
+	EnableTopics          bool    `json:"enable_topics"`
+	EnableProfiles        bool    `json:"enable_profiles"`
+	EnableLLMChunk        bool    `json:"enable_llm_chunk"`
+	SummaryUseLLMTopics   bool    `json:"summary_use_llm_topics"`
+	SummaryTimeoutSeconds int     `json:"summary_timeout_seconds"`
+	RealtimeIndex         bool    `json:"realtime_index"`
+	IndexWorkers          int     `json:"index_workers"`
+	ScopeTopGroups        int     `json:"scope_top_groups"`
+	RecallK               int     `json:"recall_k"`
+	TopN                  int     `json:"top_n"`
+	SimilarityThreshold   float64 `json:"similarity_threshold"`
 }
 
 func (s *Service) handleSemanticConfigGet(c *gin.Context) {
@@ -273,34 +887,41 @@ func (s *Service) handleSemanticConfigGet(c *gin.Context) {
 	}
 	norm := conf.NormalizeSemanticConfig(*cfg)
 	writeByFormat(c, gin.H{
-		"enabled":              norm.Enabled,
-		"api_key":              "",
-		"has_api_key":          strings.TrimSpace(norm.APIKey) != "",
-		"base_url":             norm.BaseURL,
-		"ollama_base_url":      norm.OllamaBaseURL,
-		"deepseek_api_key":     "",
-		"has_deepseek_api_key": strings.TrimSpace(norm.DeepSeekAPIKey) != "",
-		"deepseek_base_url":    norm.DeepSeekBaseURL,
-		"embedding_provider":   norm.EmbeddingProvider,
-		"rerank_provider":      norm.RerankProvider,
-		"chat_provider":        norm.ChatProvider,
-		"embedding_model":      norm.EmbeddingModel,
-		"rerank_model":         norm.RerankModel,
-		"chat_model":           norm.ChatModel,
-		"chat_thinking":        norm.ChatThinking,
-		"chat_max_tokens":      norm.ChatMaxTokens,
-		"chat_temperature":     norm.ChatTemperature,
-		"embedding_dimension":  norm.EmbeddingDimension,
-		"enable_rerank":        norm.EnableRerank,
-		"enable_qa":            norm.EnableQA,
-		"enable_topics":        norm.EnableTopics,
-		"enable_profiles":      norm.EnableProfiles,
-		"enable_llm_chunk":     norm.EnableLLMChunk,
-		"realtime_index":       norm.RealtimeIndex,
-		"index_workers":        norm.IndexWorkers,
-		"recall_k":             norm.RecallK,
-		"top_n":                norm.TopN,
-		"similarity_threshold": norm.SimilarityThreshold,
+		"enabled":                 norm.Enabled,
+		"api_key":                 "",
+		"has_api_key":             strings.TrimSpace(norm.APIKey) != "",
+		"base_url":                norm.BaseURL,
+		"ollama_base_url":         norm.OllamaBaseURL,
+		"deepseek_api_key":        "",
+		"has_deepseek_api_key":    strings.TrimSpace(norm.DeepSeekAPIKey) != "",
+		"deepseek_base_url":       norm.DeepSeekBaseURL,
+		"custom_chat_api_key":     "",
+		"has_custom_chat_api_key": strings.TrimSpace(norm.CustomChatAPIKey) != "",
+		"custom_chat_base_url":    norm.CustomChatBaseURL,
+		"embedding_provider":      norm.EmbeddingProvider,
+		"rerank_provider":         norm.RerankProvider,
+		"chat_provider":           norm.ChatProvider,
+		"embedding_model":         norm.EmbeddingModel,
+		"rerank_model":            norm.RerankModel,
+		"chat_model":              norm.ChatModel,
+		"chat_thinking":           norm.ChatThinking,
+		"chat_max_tokens":         norm.ChatMaxTokens,
+		"chat_temperature":        norm.ChatTemperature,
+		"embedding_dimension":     norm.EmbeddingDimension,
+		"enable_rerank":           norm.EnableRerank,
+		"enable_qa":               norm.EnableQA,
+		"enable_topics":           norm.EnableTopics,
+		"enable_profiles":         norm.EnableProfiles,
+		"enable_llm_chunk":        norm.EnableLLMChunk,
+		"summary_use_llm_topics":  norm.SummaryUseLLMTopics,
+		"summary_timeout_seconds": norm.SummaryTimeoutSeconds,
+		"realtime_index":          norm.RealtimeIndex,
+		"index_workers":           norm.IndexWorkers,
+		"scope_top_groups":        norm.ScopeTopGroups,
+		"recall_k":                norm.RecallK,
+		"top_n":                   norm.TopN,
+		"similarity_threshold":    norm.SimilarityThreshold,
+		"model_presets":           semanticModelPresets(),
 	}, c.Query("format"))
 }
 
@@ -311,32 +932,37 @@ func (s *Service) handleSemanticConfigSet(c *gin.Context) {
 		return
 	}
 	cfg := conf.NormalizeSemanticConfig(conf.SemanticConfig{
-		Enabled:             true,
-		APIKey:              strings.TrimSpace(req.APIKey),
-		BaseURL:             strings.TrimSpace(req.BaseURL),
-		OllamaBaseURL:       strings.TrimSpace(req.OllamaBaseURL),
-		DeepSeekAPIKey:      strings.TrimSpace(req.DeepSeekAPIKey),
-		DeepSeekBaseURL:     strings.TrimSpace(req.DeepSeekBaseURL),
-		EmbeddingProvider:   strings.TrimSpace(req.EmbeddingProvider),
-		RerankProvider:      strings.TrimSpace(req.RerankProvider),
-		ChatProvider:        strings.TrimSpace(req.ChatProvider),
-		EmbeddingModel:      strings.TrimSpace(req.EmbeddingModel),
-		RerankModel:         strings.TrimSpace(req.RerankModel),
-		ChatModel:           strings.TrimSpace(req.ChatModel),
-		ChatThinking:        req.ChatThinking,
-		ChatMaxTokens:       req.ChatMaxTokens,
-		ChatTemperature:     req.ChatTemperature,
-		EmbeddingDimension:  req.EmbeddingDimension,
-		EnableRerank:        true,
-		EnableQA:            true,
-		EnableTopics:        true,
-		EnableProfiles:      true,
-		EnableLLMChunk:      req.EnableLLMChunk,
-		RealtimeIndex:       true,
-		IndexWorkers:        req.IndexWorkers,
-		RecallK:             req.RecallK,
-		TopN:                req.TopN,
-		SimilarityThreshold: req.SimilarityThreshold,
+		Enabled:               true,
+		APIKey:                strings.TrimSpace(req.APIKey),
+		BaseURL:               strings.TrimSpace(req.BaseURL),
+		OllamaBaseURL:         strings.TrimSpace(req.OllamaBaseURL),
+		DeepSeekAPIKey:        strings.TrimSpace(req.DeepSeekAPIKey),
+		DeepSeekBaseURL:       strings.TrimSpace(req.DeepSeekBaseURL),
+		CustomChatAPIKey:      strings.TrimSpace(req.CustomChatAPIKey),
+		CustomChatBaseURL:     strings.TrimSpace(req.CustomChatBaseURL),
+		EmbeddingProvider:     strings.TrimSpace(req.EmbeddingProvider),
+		RerankProvider:        strings.TrimSpace(req.RerankProvider),
+		ChatProvider:          strings.TrimSpace(req.ChatProvider),
+		EmbeddingModel:        strings.TrimSpace(req.EmbeddingModel),
+		RerankModel:           strings.TrimSpace(req.RerankModel),
+		ChatModel:             strings.TrimSpace(req.ChatModel),
+		ChatThinking:          req.ChatThinking,
+		ChatMaxTokens:         req.ChatMaxTokens,
+		ChatTemperature:       req.ChatTemperature,
+		EmbeddingDimension:    req.EmbeddingDimension,
+		EnableRerank:          req.EnableRerank,
+		EnableQA:              true,
+		EnableTopics:          true,
+		EnableProfiles:        true,
+		EnableLLMChunk:        req.EnableLLMChunk,
+		SummaryUseLLMTopics:   req.SummaryUseLLMTopics,
+		SummaryTimeoutSeconds: req.SummaryTimeoutSeconds,
+		RealtimeIndex:         true,
+		IndexWorkers:          req.IndexWorkers,
+		ScopeTopGroups:        req.ScopeTopGroups,
+		RecallK:               req.RecallK,
+		TopN:                  req.TopN,
+		SimilarityThreshold:   req.SimilarityThreshold,
 	})
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		if old := s.conf.GetSemanticConfig(); old != nil {
@@ -348,6 +974,11 @@ func (s *Service) handleSemanticConfigSet(c *gin.Context) {
 			cfg.DeepSeekAPIKey = strings.TrimSpace(old.DeepSeekAPIKey)
 		}
 	}
+	if strings.TrimSpace(cfg.CustomChatAPIKey) == "" {
+		if old := s.conf.GetSemanticConfig(); old != nil {
+			cfg.CustomChatAPIKey = strings.TrimSpace(old.CustomChatAPIKey)
+		}
+	}
 	if s.semantic == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "semantic manager unavailable"})
 		return
@@ -357,6 +988,60 @@ func (s *Service) handleSemanticConfigSet(c *gin.Context) {
 }
 
 func (s *Service) handleSemanticTest(c *gin.Context) {
+	cfg := s.semanticConfigForTestRequest(c)
+	if s.semantic == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "semantic manager unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+	if err := s.semantic.TestConnection(ctx, cfg); err != nil {
+		c.JSON(http.StatusOK, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Service) handleSemanticTestCapability(c *gin.Context) {
+	target := strings.TrimSpace(c.Param("target"))
+	cfg := s.semanticConfigForTestRequest(c)
+	if s.semantic == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "target": target, "error": "semantic manager unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+	if err := s.semantic.TestConnectionCapability(ctx, cfg, target); err != nil {
+		c.JSON(http.StatusOK, gin.H{"ok": false, "target": target, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "target": target})
+}
+
+func (s *Service) handleSemanticOllamaHealth(c *gin.Context) {
+	cfg := conf.SemanticConfig{}
+	if cur := s.conf.GetSemanticConfig(); cur != nil {
+		cfg = *cur
+	}
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	if s.semantic == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "semantic manager unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+	report := s.semantic.OllamaHealth(ctx, cfg)
+	ok := report.Online && len(report.MissingModels) == 0
+	if cfg.ChatProvider == conf.ProviderOllama && strings.TrimSpace(cfg.ChatModel) != "" && !report.ThinkFalseSupported {
+		ok = false
+	}
+	writeByFormat(c, gin.H{
+		"ok":     ok,
+		"report": report,
+	}, c.Query("format"))
+}
+
+func (s *Service) semanticConfigForTestRequest(c *gin.Context) conf.SemanticConfig {
 	cfg := conf.SemanticConfig{}
 	if cur := s.conf.GetSemanticConfig(); cur != nil {
 		cfg = *cur
@@ -375,17 +1060,12 @@ func (s *Service) handleSemanticTest(c *gin.Context) {
 			cfg.DeepSeekAPIKey = strings.TrimSpace(old.DeepSeekAPIKey)
 		}
 	}
-	if s.semantic == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "semantic manager unavailable"})
-		return
+	if strings.TrimSpace(cfg.CustomChatAPIKey) == "" {
+		if old := s.conf.GetSemanticConfig(); old != nil {
+			cfg.CustomChatAPIKey = strings.TrimSpace(old.CustomChatAPIKey)
+		}
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
-	defer cancel()
-	if err := s.semantic.TestConnection(ctx, cfg); err != nil {
-		c.JSON(http.StatusOK, gin.H{"ok": false, "error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	return cfg
 }
 
 func (s *Service) handleSemanticIndexStatus(c *gin.Context) {
@@ -417,13 +1097,34 @@ func (s *Service) handleSemanticIndexPreview(c *gin.Context) {
 	writeByFormat(c, preview, c.Query("format"))
 }
 
+func semanticRebuildBoolQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) handleSemanticRebuild(c *gin.Context) {
 	if s.semantic == nil {
 		errors.Err(c, fmt.Errorf("semantic manager unavailable"))
 		return
 	}
-	reset := strings.EqualFold(strings.TrimSpace(c.Query("reset")), "1") ||
-		strings.EqualFold(strings.TrimSpace(c.Query("reset")), "true")
+	reset := semanticRebuildBoolQuery(c.Query("reset"))
+	if semanticRebuildBoolQuery(c.Query("resume")) {
+		status := s.semantic.Status()
+		if status.Paused {
+			if err := s.semantic.Resume(12 * time.Hour); err != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "status": s.semantic.Status()})
+				return
+			}
+			if status.PausedMode == "rebuild" {
+				writeByFormat(c, gin.H{"ok": true, "accepted": true, "resumed": true, "status": s.semantic.Status()}, c.Query("format"))
+				return
+			}
+		}
+	}
 	if err := s.semantic.StartRebuild(12*time.Hour, reset); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "status": s.semantic.Status()})
 		return
@@ -609,17 +1310,54 @@ func (s *Service) handleSemanticTopics(c *gin.Context) {
 func (s *Service) handleDashboardTrend(c *gin.Context) {
 	chat := strings.TrimSpace(c.Query("chat"))
 	windowKey, windowLabel, start, end := parseSemanticWindow(c.Query("window"))
+	sampleStrategy := normalizeDashboardSampleStrategy(c.DefaultQuery("sample", "balanced"))
+	summaryConfig := conf.NormalizeSemanticConfig(conf.SemanticConfig{})
+	summaryOptions := dashboardSummaryOptions(summaryConfig)
+	if s.conf != nil {
+		if cfg := s.conf.GetSemanticConfig(); cfg != nil {
+			summaryConfig = conf.NormalizeSemanticConfig(*cfg)
+			summaryOptions = dashboardSummaryOptions(summaryConfig)
+		}
+	}
+	wantSummary := strings.EqualFold(strings.TrimSpace(c.DefaultQuery("summary", "1")), "1")
+	wantPreview := strings.EqualFold(strings.TrimSpace(c.Query("preview")), "1")
+	if !wantSummary && !wantPreview {
+		daily, count, truncated, err := s.fastDashboardTrendDaily(chat, start, end)
+		if err != nil {
+			errors.Err(c, err)
+			return
+		}
+		writeByFormat(c, gin.H{
+			"chat":            chat,
+			"window":          windowKey,
+			"window_label":    windowLabel,
+			"from":            formatWindowTime(start),
+			"to":              formatWindowTime(end),
+			"count":           count,
+			"truncated":       truncated,
+			"topics":          []map[string]any{},
+			"topics_source":   "daily_counts",
+			"topics_error":    "",
+			"mentions":        []map[string]any{},
+			"preview":         dashboardSummaryPreview{},
+			"daily":           daily,
+			"sample_strategy": sampleStrategy,
+			"summary":         "",
+			"summary_error":   "",
+			"source":          "daily_counts",
+		}, c.Query("format"))
+		return
+	}
 	msgs, truncated, err := s.collectSemanticMessages(chat, start, end)
 	if err != nil {
 		errors.Err(c, err)
 		return
 	}
 	daily := summarizeDailyMessages(msgs, start, end)
-	wantSummary := strings.EqualFold(strings.TrimSpace(c.DefaultQuery("summary", "1")), "1")
 	topicsSource := "local_fallback"
 	topicsErr := error(nil)
 	topics := summarizeTopics(msgs, 50)
-	if wantSummary {
+	if wantSummary && summaryOptions.UseLLMTopics {
 		if llmTopics, err := s.extractDashboardTopicsWithLLM(c.Request.Context(), msgs, 50); err == nil && len(llmTopics) > 0 {
 			topics = llmTopics
 			topicsSource = "llm"
@@ -628,41 +1366,812 @@ func (s *Service) handleDashboardTrend(c *gin.Context) {
 		}
 	}
 	mentions := summarizeMentions(msgs, 20)
+	preview := buildDashboardSummaryPreview(msgs, topics, 10)
 	summary := ""
 	summaryErr := error(nil)
+	summaryCached := false
+	summaryCachedAt := ""
+	summaryCacheKey := dashboardSummaryCacheKeyForConfig(chat, windowKey, sampleStrategy, start, end, msgs, summaryConfig)
+	if wantSummary && !strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1") {
+		if cached, ok := s.getDashboardSummaryCache(summaryCacheKey); ok {
+			summary = cached.Summary
+			summaryCached = true
+			summaryCachedAt = cached.CachedAt.Format(time.RFC3339)
+			wantSummary = false
+		}
+	}
 	if wantSummary {
-		rawMessages := dashboardSummaryMessageRows(msgs, 260)
+		rawMessages := dashboardSummaryMessageRowsByStrategy(msgs, dashboardSummaryRawMessageLimit, sampleStrategy, topics)
 		summary, summaryErr = s.summarizeSemanticWithTimeout(c.Request.Context(), "仪表盘热点摘要", gin.H{
 			"window":              windowLabel,
 			"chat":                chat,
 			"count":               len(msgs),
+			"sample_strategy":     sampleStrategy,
 			"raw_message_sampled": len(rawMessages) < len(msgs),
 			"raw_message_count":   len(rawMessages),
+			"raw_message_limit":   dashboardSummaryRawMessageLimit,
 			"raw_messages":        rawMessages,
-			"daily":               lastN(daily, 45),
-			"llm_topics":          firstN(topics, 20),
+			"daily":               lastN(daily, dashboardSummaryDailyLimit),
+			"llm_topics":          firstN(topics, dashboardSummaryTopicLimit),
 			"topics_source":       topicsSource,
-			"top_mentions":        firstN(mentions, 15),
+			"top_mentions":        firstN(mentions, dashboardSummaryMentionLimit),
 			"instruction":         "请优先基于 raw_messages 原始聊天内容自行提炼热点，llm_topics 是已由模型归并过的候选主题，top_mentions 表示被 @ 最多的人。输出 Markdown 中文仪表盘热点摘要，包含：1. 主要结论；2. 值得关注的变化；3. 被 @ 关注点；4. 不确定性与使用提醒。不要逐条复述原始消息，不要编造统计中没有的信息。",
-		}, 45*time.Second)
+		}, summaryOptions.Timeout)
+		if summaryErr == nil && strings.TrimSpace(summary) != "" {
+			s.setDashboardSummaryCache(summaryCacheKey, summary)
+		}
 	}
 	writeByFormat(c, gin.H{
-		"chat":          chat,
-		"window":        windowKey,
-		"window_label":  windowLabel,
-		"from":          formatWindowTime(start),
-		"to":            formatWindowTime(end),
-		"count":         len(msgs),
-		"truncated":     truncated,
-		"topics":        topics,
-		"topics_source": topicsSource,
-		"topics_error":  errorString(topicsErr),
-		"mentions":      mentions,
-		"daily":         daily,
-		"summary":       summary,
-		"summary_error": errorString(summaryErr),
-		"source":        "messages",
+		"chat":                  chat,
+		"window":                windowKey,
+		"window_label":          windowLabel,
+		"from":                  formatWindowTime(start),
+		"to":                    formatWindowTime(end),
+		"count":                 len(msgs),
+		"truncated":             truncated,
+		"topics":                topics,
+		"topics_source":         topicsSource,
+		"topics_error":          errorString(topicsErr),
+		"mentions":              mentions,
+		"preview":               preview,
+		"daily":                 daily,
+		"sample_strategy":       sampleStrategy,
+		"summary":               summary,
+		"summary_error":         errorString(summaryErr),
+		"summary_error_kind":    dashboardSummaryErrorKind(summaryErr),
+		"summary_error_message": dashboardSummaryErrorMessage(summaryErr),
+		"summary_cached":        summaryCached,
+		"summary_cached_at":     summaryCachedAt,
+		"source":                "messages",
 	}, c.Query("format"))
+}
+
+func (s *Service) handleDashboardSummaryJobCreate(c *gin.Context) {
+	job, refresh, err := s.prepareDashboardSummaryJob(c)
+	if err != nil {
+		errors.Err(c, err)
+		return
+	}
+	if !refresh && s.analyticsCache != nil {
+		if cached, ok := s.analyticsCache.getDashboardSummary(job.CacheKey); ok {
+			cachedJob := dashboardSummaryJobFromCachedPayload(job.CacheKey, cached)
+			cachedJob.BasePayload = mergeDashboardSummaryPayload(job.BasePayload, cachedJob.BasePayload)
+			cachedJob.Diagnostics = mergeDashboardSummaryPayload(job.Diagnostics, cachedJob.Diagnostics)
+			cachedJob.Model = job.Model
+			cachedJob.PromptVersion = job.PromptVersion
+			registered, _ := s.registerDashboardSummaryJob(cachedJob)
+			writeByFormat(c, dashboardSummaryJobResponse(registered), c.Query("format"))
+			return
+		}
+	}
+	registered, reused := s.registerDashboardSummaryJob(job)
+	if !reused {
+		go s.runDashboardSummaryJob(registered.ID)
+	}
+	writeByFormat(c, dashboardSummaryJobResponse(registered), c.Query("format"))
+}
+
+func (s *Service) handleDashboardSummaryJobGet(c *gin.Context) {
+	jobID := strings.TrimSpace(c.Param("job_id"))
+	job, ok := s.getDashboardSummaryJob(jobID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "summary job not found"})
+		return
+	}
+	writeByFormat(c, dashboardSummaryJobResponse(job), c.Query("format"))
+}
+
+func (s *Service) handleDashboardSummaryJobStream(c *gin.Context) {
+	jobID := strings.TrimSpace(c.Param("job_id"))
+	job, ok := s.getDashboardSummaryJob(jobID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "summary job not found"})
+		return
+	}
+
+	w := c.Writer
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	writeEvent := func(event string, payload any) error {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+	emit := func(event string, job *dashboardSummaryJob, delta string) error {
+		payload := dashboardSummaryJobResponse(job)
+		if delta != "" {
+			payload["delta"] = delta
+		}
+		return writeEvent(event, payload)
+	}
+
+	if err := emit("snapshot", job, ""); err != nil {
+		return
+	}
+	lastStatus := job.Status
+	lastSummary := job.Summary
+	lastUpdated := job.UpdatedAt
+	if dashboardSummaryJobTerminal(job.Status) {
+		_ = emit("done", job, "")
+		return
+	}
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case <-keepalive.C:
+			if err := writeEvent("keepalive", gin.H{"ts": time.Now().Format(time.RFC3339)}); err != nil {
+				return
+			}
+		case <-ticker.C:
+			job, ok := s.getDashboardSummaryJob(jobID)
+			if !ok {
+				_ = writeEvent("error", gin.H{"error": "summary job not found"})
+				return
+			}
+			event := ""
+			delta := ""
+			if job.Summary != lastSummary {
+				event = "delta"
+				if strings.HasPrefix(job.Summary, lastSummary) {
+					delta = strings.TrimPrefix(job.Summary, lastSummary)
+				}
+			} else if job.Status != lastStatus || !job.UpdatedAt.Equal(lastUpdated) {
+				event = "snapshot"
+			}
+			if event != "" {
+				if err := emit(event, job, delta); err != nil {
+					return
+				}
+			}
+			lastStatus = job.Status
+			lastSummary = job.Summary
+			lastUpdated = job.UpdatedAt
+			if dashboardSummaryJobTerminal(job.Status) {
+				_ = emit("done", job, "")
+				return
+			}
+		}
+	}
+}
+
+func (s *Service) prepareDashboardSummaryJob(c *gin.Context) (*dashboardSummaryJob, bool, error) {
+	chat := strings.TrimSpace(c.Query("chat"))
+	windowKey, windowLabel, start, end := parseSemanticWindow(c.Query("window"))
+	sampleStrategy := normalizeDashboardSampleStrategy(c.DefaultQuery("sample", "balanced"))
+	refresh := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1")
+	cfg := conf.NormalizeSemanticConfig(conf.SemanticConfig{})
+	if s.conf != nil {
+		if cur := s.conf.GetSemanticConfig(); cur != nil {
+			cfg = conf.NormalizeSemanticConfig(*cur)
+		}
+	}
+	summaryOptions := dashboardSummaryOptions(cfg)
+	msgs, truncated, err := s.collectSemanticMessages(chat, start, end)
+	if err != nil {
+		return nil, refresh, err
+	}
+	daily := summarizeDailyMessages(msgs, start, end)
+	topics := summarizeTopics(msgs, 50)
+	mentions := summarizeMentions(msgs, 20)
+	preview := buildDashboardSummaryPreview(msgs, topics, 10)
+	rawMessages := dashboardSummaryMessageRowsByStrategy(msgs, dashboardSummaryRawMessageLimit, sampleStrategy, topics)
+	cacheKey := dashboardSummaryCacheKeyForConfig(chat, windowKey, sampleStrategy, start, end, msgs, cfg)
+	diagnostics := gin.H{
+		"cache_key":                cacheKey,
+		"chat_provider":            strings.TrimSpace(cfg.ChatProvider),
+		"chat_model":               strings.TrimSpace(cfg.ChatModel),
+		"model":                    strings.TrimSpace(cfg.ChatProvider) + "/" + strings.TrimSpace(cfg.ChatModel),
+		"prompt_version":           dashboardSummaryPromptVersion,
+		"summary_token_cap":        semantic.SummaryChatMaxTokens,
+		"think":                    false,
+		"timeout_seconds":          int(summaryOptions.Timeout / time.Second),
+		"raw_message_count":        len(rawMessages),
+		"raw_message_limit":        dashboardSummaryRawMessageLimit,
+		"raw_message_sampled":      len(rawMessages) < len(msgs),
+		"source_message_count":     len(msgs),
+		"sample_strategy":          sampleStrategy,
+		"persistent_cache_enabled": s.analyticsCache != nil,
+	}
+	basePayload := gin.H{
+		"chat":                  chat,
+		"window":                windowKey,
+		"window_label":          windowLabel,
+		"from":                  formatWindowTime(start),
+		"to":                    formatWindowTime(end),
+		"count":                 len(msgs),
+		"truncated":             truncated,
+		"topics":                topics,
+		"topics_source":         "local_fallback",
+		"topics_error":          "",
+		"mentions":              mentions,
+		"preview":               preview,
+		"daily":                 daily,
+		"sample_strategy":       sampleStrategy,
+		"summary":               "",
+		"summary_error":         "",
+		"summary_error_kind":    "",
+		"summary_error_message": "",
+		"summary_cached":        false,
+		"summary_cached_at":     "",
+		"source":                "summary_job",
+	}
+	summaryPayload := gin.H{
+		"window":              windowLabel,
+		"chat":                chat,
+		"count":               len(msgs),
+		"sample_strategy":     sampleStrategy,
+		"raw_message_sampled": len(rawMessages) < len(msgs),
+		"raw_message_count":   len(rawMessages),
+		"raw_message_limit":   dashboardSummaryRawMessageLimit,
+		"raw_messages":        rawMessages,
+		"daily":               lastN(daily, dashboardSummaryDailyLimit),
+		"llm_topics":          firstN(topics, dashboardSummaryTopicLimit),
+		"topics_source":       "local_fallback",
+		"top_mentions":        firstN(mentions, dashboardSummaryMentionLimit),
+		"instruction":         "请基于 raw_messages 原始聊天内容提炼热点，输出简洁中文仪表盘热点摘要，不要逐条复述原始消息，不要编造统计中没有的信息。",
+	}
+	now := time.Now()
+	return &dashboardSummaryJob{
+		CacheKey:       cacheKey,
+		Status:         dashboardSummaryStatusQueued,
+		BasePayload:    basePayload,
+		SummaryPayload: summaryPayload,
+		SummaryTitle:   "仪表盘热点摘要",
+		Diagnostics:    diagnostics,
+		Model:          strings.TrimSpace(cfg.ChatProvider) + "/" + strings.TrimSpace(cfg.ChatModel),
+		PromptVersion:  dashboardSummaryPromptVersion,
+		Timeout:        summaryOptions.Timeout,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}, refresh, nil
+}
+
+func (s *Service) runDashboardSummaryJob(jobID string) {
+	if s == nil || strings.TrimSpace(jobID) == "" {
+		return
+	}
+	if s.summaryJobSem == nil {
+		s.summaryJobSem = make(chan struct{}, 1)
+	}
+	s.summaryJobSem <- struct{}{}
+	defer func() { <-s.summaryJobSem }()
+
+	var title string
+	var payload gin.H
+	var timeout time.Duration
+	s.updateDashboardSummaryJob(jobID, func(job *dashboardSummaryJob) {
+		job.Status = dashboardSummaryStatusRunning
+		job.StartedAt = time.Now()
+		title = job.SummaryTitle
+		payload = cloneStatsPayload(job.SummaryPayload)
+		timeout = job.Timeout
+	})
+	if strings.TrimSpace(title) == "" || payload == nil {
+		return
+	}
+	summary, summaryErr := s.summarizeSemanticStreamWithTimeout(context.Background(), title, payload, timeout, func(delta string) error {
+		if strings.TrimSpace(delta) == "" {
+			return nil
+		}
+		s.updateDashboardSummaryJob(jobID, func(job *dashboardSummaryJob) {
+			job.Summary += delta
+		})
+		return nil
+	})
+	if summaryErr == nil && strings.TrimSpace(summary) == "" {
+		summaryErr = fmt.Errorf("summary returned empty content")
+	}
+	finishedAt := time.Now()
+	s.updateDashboardSummaryJob(jobID, func(job *dashboardSummaryJob) {
+		job.FinishedAt = finishedAt
+		if summaryErr != nil {
+			job.Status = dashboardSummaryStatusFailed
+			job.SummaryError = errorString(summaryErr)
+			job.SummaryErrorKind = dashboardSummaryErrorKind(summaryErr)
+			job.SummaryErrorMessage = dashboardSummaryErrorMessage(summaryErr)
+			if job.SummaryErrorMessage == "" {
+				job.SummaryErrorMessage = "AI 摘要暂时不可用，已显示本地统计和高频主题词。"
+			}
+			return
+		}
+		job.Status = dashboardSummaryStatusCompleted
+		job.Summary = strings.TrimSpace(summary)
+		job.SummaryError = ""
+		job.SummaryErrorKind = ""
+		job.SummaryErrorMessage = ""
+	})
+	job, ok := s.getDashboardSummaryJob(jobID)
+	if !ok || job == nil || job.Status != dashboardSummaryStatusCompleted {
+		return
+	}
+	if s.analyticsCache != nil {
+		s.analyticsCache.setDashboardSummary(job.CacheKey, dashboardSummaryJobResponse(job), job.Model, job.PromptVersion, dashboardSummaryCacheTTL)
+		s.updateDashboardSummaryJob(jobID, func(job *dashboardSummaryJob) {
+			job.PersistentCacheWrite = true
+		})
+	}
+	s.setDashboardSummaryCache(job.CacheKey, job.Summary)
+}
+
+func dashboardSummaryJobFromCachedPayload(cacheKey string, payload gin.H) *dashboardSummaryJob {
+	now := time.Now()
+	diagnostics := gin.H{}
+	if raw, ok := payload["diagnostics"].(map[string]any); ok {
+		for k, v := range raw {
+			diagnostics[k] = v
+		}
+	} else if raw, ok := payload["diagnostics"].(gin.H); ok {
+		diagnostics = cloneStatsPayload(raw)
+	}
+	return &dashboardSummaryJob{
+		CacheKey:            cacheKey,
+		Status:              dashboardSummaryStatusCached,
+		BasePayload:         cloneStatsPayload(payload),
+		Summary:             stringFromDashboardSummaryPayload(payload["summary"]),
+		SummaryError:        "",
+		SummaryErrorKind:    "",
+		SummaryErrorMessage: "",
+		Diagnostics:         diagnostics,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+		FinishedAt:          now,
+		PersistentCacheHit:  true,
+	}
+}
+
+func mergeDashboardSummaryPayload(base, overlay gin.H) gin.H {
+	out := cloneStatsPayload(base)
+	if out == nil {
+		out = gin.H{}
+	}
+	for k, v := range overlay {
+		out[k] = v
+	}
+	return out
+}
+
+func stringFromDashboardSummaryPayload(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+type dashboardSummaryRuntimeOptions struct {
+	UseLLMTopics bool
+	Timeout      time.Duration
+}
+
+func dashboardSummaryOptions(cfg conf.SemanticConfig) dashboardSummaryRuntimeOptions {
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	return dashboardSummaryRuntimeOptions{
+		UseLLMTopics: cfg.SummaryUseLLMTopics,
+		Timeout:      time.Duration(cfg.SummaryTimeoutSeconds) * time.Second,
+	}
+}
+
+func dashboardSummaryErrorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "context deadline exceeded"),
+		strings.Contains(msg, "deadline exceeded"),
+		strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "timed out"):
+		return "timeout"
+	case strings.Contains(msg, "connection refused"),
+		strings.Contains(msg, "connectex"),
+		strings.Contains(msg, "no connection could be made"):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
+
+func dashboardSummaryErrorMessage(err error) string {
+	switch dashboardSummaryErrorKind(err) {
+	case "timeout":
+		return "本地 AI 摘要生成超时。已保留本地主题词和统计结果；可以缩小时间范围、选择单个群聊、换用更小模型或稍后重试。"
+	case "unavailable":
+		return "本地 AI 服务不可用。请确认 Ollama 已启动，并且聊天模型已下载。"
+	case "error":
+		return "AI 摘要暂时不可用，已显示本地统计和高频主题词。"
+	default:
+		return ""
+	}
+}
+
+type dashboardOverviewSummary struct {
+	TotalMessages   int64    `json:"total_messages" yaml:"total_messages"`
+	ActiveGroups    int      `json:"active_groups" yaml:"active_groups"`
+	ActiveSenders   int      `json:"active_senders" yaml:"active_senders"`
+	ActiveSenderIDs []string `json:"active_sender_ids" yaml:"active_sender_ids"`
+}
+
+type dashboardComparisonMetric struct {
+	Current  int64   `json:"current" yaml:"current"`
+	Previous int64   `json:"previous" yaml:"previous"`
+	Delta    int64   `json:"delta" yaml:"delta"`
+	DeltaPct float64 `json:"delta_pct" yaml:"delta_pct"`
+}
+
+type dashboardOverviewComparison struct {
+	WindowLabel   string                    `json:"window_label" yaml:"window_label"`
+	BaselineLabel string                    `json:"baseline_label" yaml:"baseline_label"`
+	TotalMessages dashboardComparisonMetric `json:"total_messages" yaml:"total_messages"`
+	ActiveGroups  dashboardComparisonMetric `json:"active_groups" yaml:"active_groups"`
+	ActiveSenders dashboardComparisonMetric `json:"active_senders" yaml:"active_senders"`
+	BaselineFrom  string                    `json:"baseline_from" yaml:"baseline_from"`
+	BaselineTo    string                    `json:"baseline_to" yaml:"baseline_to"`
+}
+
+func buildDashboardOverviewSummary(items []statsResponse) dashboardOverviewSummary {
+	summary := dashboardOverviewSummary{}
+	activeSenderIDs := map[string]struct{}{}
+	for _, item := range items {
+		if item.Total <= 0 {
+			continue
+		}
+		summary.TotalMessages += int64(item.Total)
+		summary.ActiveGroups++
+		for _, rawID := range item.ActiveSenderIDs {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				continue
+			}
+			activeSenderIDs[id] = struct{}{}
+		}
+	}
+	summary.ActiveSenderIDs = make([]string, 0, len(activeSenderIDs))
+	for id := range activeSenderIDs {
+		summary.ActiveSenderIDs = append(summary.ActiveSenderIDs, id)
+	}
+	sort.Strings(summary.ActiveSenderIDs)
+	summary.ActiveSenders = len(summary.ActiveSenderIDs)
+	return summary
+}
+
+func topDashboardGroupStats(items []statsResponse, limit int) []statsResponse {
+	if limit <= 0 {
+		return nil
+	}
+	filtered := make([]statsResponse, 0, len(items))
+	for _, item := range items {
+		if item.Total <= 0 {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].Total != filtered[j].Total {
+			return filtered[i].Total > filtered[j].Total
+		}
+		left := strings.TrimSpace(filtered[i].Chat)
+		if left == "" {
+			left = filtered[i].UserName
+		}
+		right := strings.TrimSpace(filtered[j].Chat)
+		if right == "" {
+			right = filtered[j].UserName
+		}
+		return left < right
+	})
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered
+}
+
+func dashboardComparisonWindow(start, end time.Time) (time.Time, time.Time, bool) {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return time.Time{}, time.Time{}, false
+	}
+	startDay := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
+	endDay := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, end.Location())
+	days := int(endDay.Sub(startDay)/(24*time.Hour)) + 1
+	if days <= 0 || days > 370 {
+		return time.Time{}, time.Time{}, false
+	}
+	prevEnd := startDay.Add(-time.Nanosecond)
+	prevStart := startDay.AddDate(0, 0, -days)
+	return prevStart, prevEnd, true
+}
+
+func dashboardSingleDayStatDate(start, end time.Time) (string, bool) {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return "", false
+	}
+	startDay := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
+	endDay := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, end.Location())
+	if !startDay.Equal(endDay) {
+		return "", false
+	}
+	return startDay.Format("2006-01-02"), true
+}
+
+func buildDashboardOverviewComparison(current, previous dashboardOverviewSummary, windowLabel, baselineLabel string) dashboardOverviewComparison {
+	return dashboardOverviewComparison{
+		WindowLabel:   windowLabel,
+		BaselineLabel: baselineLabel,
+		TotalMessages: dashboardComparisonMetricFrom(current.TotalMessages, previous.TotalMessages),
+		ActiveGroups:  dashboardComparisonMetricFrom(int64(current.ActiveGroups), int64(previous.ActiveGroups)),
+		ActiveSenders: dashboardComparisonMetricFrom(int64(current.ActiveSenders), int64(previous.ActiveSenders)),
+	}
+}
+
+func dashboardComparisonMetricFrom(current, previous int64) dashboardComparisonMetric {
+	delta := current - previous
+	pct := 0.0
+	if previous > 0 {
+		pct = float64(delta) * 100 / float64(previous)
+	}
+	return dashboardComparisonMetric{
+		Current:  current,
+		Previous: previous,
+		Delta:    delta,
+		DeltaPct: pct,
+	}
+}
+
+func dashboardComparisonLabels(start, end time.Time) (string, string) {
+	if start.IsZero() || end.IsZero() {
+		return "当前窗口", "上一窗口"
+	}
+	startDay := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
+	endDay := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, end.Location())
+	days := int(endDay.Sub(startDay)/(24*time.Hour)) + 1
+	today := time.Now()
+	todayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, today.Location())
+	if days == 1 && startDay.Equal(todayStart) {
+		return "今天", "昨天"
+	}
+	if days > 0 && days <= 370 {
+		return fmt.Sprintf("近%d天", days), fmt.Sprintf("上个%d天", days)
+	}
+	return "当前窗口", "上一窗口"
+}
+
+func dashboardComparisonCacheKey(sinceUnix, untilUnix int64, rawTime string) string {
+	return fmt.Sprintf("dashboard-comparison:%d:%d:%s", sinceUnix, untilUnix, strings.TrimSpace(rawTime))
+}
+
+func (s *Service) handleDashboardOverview(c *gin.Context) {
+	format := c.Query("format")
+	rawTime := strings.TrimSpace(c.Query("time"))
+	comparisonMode := strings.ToLower(strings.TrimSpace(c.DefaultQuery("comparison", "1")))
+	includeComparison := true
+	asyncComparison := false
+	switch comparisonMode {
+	case "0", "false", "off", "no":
+		includeComparison = false
+	case "async", "background":
+		asyncComparison = true
+	}
+	start, end, _, err := parseSinceUntil(c.Query("time"), c.Query("since"), c.Query("until"))
+	if err != nil {
+		errors.Err(c, err)
+		return
+	}
+	sinceUnix := int64(0)
+	untilUnix := int64(0)
+	if !start.IsZero() {
+		sinceUnix = start.Unix()
+	}
+	if !end.IsZero() {
+		untilUnix = end.Unix()
+	}
+	cacheKey := fmt.Sprintf("dashboard-overview:%d:%d:%s:%t", sinceUnix, untilUnix, rawTime, includeComparison)
+	if cached, ok := s.getStatsCache(cacheKey); ok {
+		writeByFormat(c, cached, format)
+		return
+	}
+	if s.analyticsCache != nil {
+		if cached, ok := s.analyticsCache.getOverview(cacheKey); ok {
+			s.setStatsCache(cacheKey, cached, 5*time.Minute)
+			writeByFormat(c, cached, format)
+			return
+		}
+	}
+
+	sessions, err := s.db.GetSessions("", 5000, 0)
+	if err != nil {
+		errors.Err(c, err)
+		return
+	}
+	groupTalkers := make([]string, 0)
+	totalGroups := 0
+	if sessions != nil {
+		for _, sess := range sessions.Items {
+			if sess == nil || classifyChatType(sess.UserName) != "group" {
+				continue
+			}
+			totalGroups++
+			groupTalkers = append(groupTalkers, sess.UserName)
+		}
+	}
+	responses := s.buildDashboardOverviewStatsResponses(groupTalkers, start, end, rawTime, sinceUnix, untilUnix)
+	summary := buildDashboardOverviewSummary(responses)
+	if statDate, ok := dashboardSingleDayStatDate(start, end); ok && s.analyticsCache != nil {
+		items := append([]statsResponse(nil), responses...)
+		go s.analyticsCache.setTalkerStats(statDate, items)
+	}
+	payload := gin.H{
+		"total_messages":    summary.TotalMessages,
+		"active_groups":     summary.ActiveGroups,
+		"total_groups":      totalGroups,
+		"active_senders":    summary.ActiveSenders,
+		"active_sender_ids": summary.ActiveSenderIDs,
+		"top_groups":        topDashboardGroupStats(responses, 10),
+		"query_since":       sinceUnix,
+		"query_until":       untilUnix,
+		"query_range_label": statsQueryRangeLabel(rawTime, sinceUnix, untilUnix),
+	}
+	if includeComparison && asyncComparison {
+		comparisonKey := dashboardComparisonCacheKey(sinceUnix, untilUnix, rawTime)
+		if s.analyticsCache != nil {
+			if cached, ok := s.analyticsCache.getOverview(comparisonKey); ok {
+				if comparison, ok := cached["comparison"]; ok {
+					payload["comparison"] = comparison
+				}
+			}
+		}
+		if _, ok := payload["comparison"]; !ok {
+			payload["comparison_pending"] = true
+			groupCopy := append([]string(nil), groupTalkers...)
+			s.startDashboardOverviewComparisonJob(comparisonKey, groupCopy, start, end, rawTime, summary)
+		}
+	} else if includeComparison {
+		if prevStart, prevEnd, ok := dashboardComparisonWindow(start, end); ok {
+			prevSince := prevStart.Unix()
+			prevUntil := prevEnd.Unix()
+			prevResponses := s.buildDashboardOverviewStatsResponses(groupTalkers, prevStart, prevEnd, rawTime, prevSince, prevUntil)
+			prevSummary := buildDashboardOverviewSummary(prevResponses)
+			windowLabel, baselineLabel := dashboardComparisonLabels(start, end)
+			comparison := buildDashboardOverviewComparison(summary, prevSummary, windowLabel, baselineLabel)
+			comparison.BaselineFrom = formatWindowTime(prevStart)
+			comparison.BaselineTo = formatWindowTime(prevEnd)
+			payload["comparison"] = comparison
+		}
+	}
+	cacheTTL := 5 * time.Minute
+	if pending, _ := payload["comparison_pending"].(bool); pending {
+		cacheTTL = 2 * time.Second
+	}
+	s.setStatsCache(cacheKey, payload, cacheTTL)
+	if s.analyticsCache != nil && cacheTTL > 2*time.Second {
+		s.analyticsCache.setOverview(cacheKey, payload, 15*time.Minute)
+	}
+	writeByFormat(c, payload, format)
+}
+
+func (s *Service) buildDashboardOverviewStatsResponses(groupTalkers []string, start, end time.Time, rawTime string, sinceUnix, untilUnix int64) []statsResponse {
+	responses := make([]statsResponse, 0, len(groupTalkers))
+	if len(groupTalkers) == 0 {
+		return responses
+	}
+	if statsByTalker, err := s.db.GetMessageStatsForTalkers(start, end, groupTalkers); err == nil {
+		for _, talker := range groupTalkers {
+			stats := statsByTalker[talker]
+			if stats == nil {
+				continue
+			}
+			responses = append(responses, s.buildStatsResponseFromAggregate(talker, rawTime, sinceUnix, untilUnix, stats))
+		}
+		return responses
+	} else {
+		log.Debug().Err(err).Msg("batch dashboard overview stats unavailable, falling back to per-group stats")
+	}
+
+	for _, talker := range groupTalkers {
+		stats, err := s.db.GetMessageStats(start, end, talker)
+		if err != nil {
+			continue
+		}
+		responses = append(responses, s.buildStatsResponseFromAggregate(talker, rawTime, sinceUnix, untilUnix, stats))
+	}
+	return responses
+}
+
+func (s *Service) startDashboardOverviewComparisonJob(cacheKey string, groupTalkers []string, start, end time.Time, rawTime string, summary dashboardOverviewSummary) {
+	if s == nil || strings.TrimSpace(cacheKey) == "" {
+		return
+	}
+	s.dashboardComparisonJobsMu.Lock()
+	if s.dashboardComparisonJobs == nil {
+		s.dashboardComparisonJobs = map[string]struct{}{}
+	}
+	if _, exists := s.dashboardComparisonJobs[cacheKey]; exists {
+		s.dashboardComparisonJobsMu.Unlock()
+		return
+	}
+	s.dashboardComparisonJobs[cacheKey] = struct{}{}
+	s.dashboardComparisonJobsMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.dashboardComparisonJobsMu.Lock()
+			delete(s.dashboardComparisonJobs, cacheKey)
+			s.dashboardComparisonJobsMu.Unlock()
+		}()
+		s.buildAndCacheDashboardOverviewComparison(cacheKey, groupTalkers, start, end, rawTime, summary)
+	}()
+}
+
+func (s *Service) buildAndCacheDashboardOverviewComparison(cacheKey string, groupTalkers []string, start, end time.Time, rawTime string, summary dashboardOverviewSummary) {
+	if s == nil || s.analyticsCache == nil || strings.TrimSpace(cacheKey) == "" {
+		return
+	}
+	prevStart, prevEnd, ok := dashboardComparisonWindow(start, end)
+	if !ok {
+		return
+	}
+	prevSince := prevStart.Unix()
+	prevUntil := prevEnd.Unix()
+	prevResponses := s.buildDashboardOverviewStatsResponses(groupTalkers, prevStart, prevEnd, rawTime, prevSince, prevUntil)
+	prevSummary := buildDashboardOverviewSummary(prevResponses)
+	windowLabel, baselineLabel := dashboardComparisonLabels(start, end)
+	comparison := buildDashboardOverviewComparison(summary, prevSummary, windowLabel, baselineLabel)
+	comparison.BaselineFrom = formatWindowTime(prevStart)
+	comparison.BaselineTo = formatWindowTime(prevEnd)
+	s.analyticsCache.setOverview(cacheKey, gin.H{"comparison": comparison}, 30*time.Minute)
+}
+
+func (s *Service) fastDashboardTrendDaily(chat string, start, end time.Time) ([]map[string]any, int, bool, error) {
+	talkers := make([]string, 0, 128)
+	chat = strings.TrimSpace(chat)
+	if chat != "" {
+		talkers = append(talkers, chat)
+	} else {
+		sessions, err := s.db.GetSessions("", 5000, 0)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if sessions != nil {
+			for _, sess := range sessions.Items {
+				if sess == nil || classifyChatType(sess.UserName) != "group" {
+					continue
+				}
+				if talker := strings.TrimSpace(sess.UserName); talker != "" {
+					talkers = append(talkers, talker)
+				}
+			}
+		}
+	}
+	if len(talkers) == 0 {
+		return fillDailyMessageCounts(nil, start, end), 0, false, nil
+	}
+	counts, err := s.db.GetDailyMessageCountsForTalkers(start, end, talkers)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	total := int64(0)
+	for _, item := range counts {
+		total += item.Count
+	}
+	return fillDailyMessageCounts(counts, start, end), int(total), false, nil
 }
 
 func (s *Service) handleSemanticProfiles(c *gin.Context) {
@@ -1680,6 +3189,24 @@ func messagesToPlainRows(msgs []*model.Message) []gin.H {
 }
 
 func dashboardSummaryMessageRows(msgs []*model.Message, maxRows int) []gin.H {
+	return dashboardMessagesToRows(selectDashboardSummaryMessagesBalanced(msgs, maxRows))
+}
+
+func dashboardSummaryMessageRowsByStrategy(msgs []*model.Message, maxRows int, strategy string, topics []map[string]any) []gin.H {
+	switch normalizeDashboardSampleStrategy(strategy) {
+	case "topic":
+		if selected := selectDashboardSummaryMessagesByTopic(msgs, maxRows, topics); len(selected) > 0 {
+			return dashboardMessagesToRows(selected)
+		}
+	case "interactive":
+		if selected := selectDashboardSummaryMessagesByInteraction(msgs, maxRows); len(selected) > 0 {
+			return dashboardMessagesToRows(selected)
+		}
+	}
+	return dashboardSummaryMessageRows(msgs, maxRows)
+}
+
+func selectDashboardSummaryMessagesBalanced(msgs []*model.Message, maxRows int) []*model.Message {
 	if maxRows <= 0 {
 		maxRows = 200
 	}
@@ -1764,6 +3291,10 @@ func dashboardSummaryMessageRows(msgs []*model.Message, maxRows int) []gin.H {
 		}
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].Time.Before(selected[j].Time) })
+	return selected
+}
+
+func dashboardMessagesToRows(selected []*model.Message) []gin.H {
 	out := make([]gin.H, 0, len(selected))
 	for _, msg := range selected {
 		text := semantic.NormalizeMessageText(msg)
@@ -1781,6 +3312,206 @@ func dashboardSummaryMessageRows(msgs []*model.Message, maxRows int) []gin.H {
 		})
 	}
 	return out
+}
+
+func normalizeDashboardSampleStrategy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "topic", "topics":
+		return "topic"
+	case "interactive", "interaction":
+		return "interactive"
+	default:
+		return "balanced"
+	}
+}
+
+func selectDashboardSummaryMessagesByTopic(msgs []*model.Message, maxRows int, topics []map[string]any) []*model.Message {
+	if maxRows <= 0 {
+		maxRows = 200
+	}
+	terms := make([]string, 0, len(topics))
+	for _, item := range topics {
+		if topic := strings.TrimSpace(toString(item["topic"])); topic != "" {
+			terms = append(terms, strings.ToLower(topic))
+		}
+	}
+	if len(terms) == 0 {
+		return nil
+	}
+	type scored struct {
+		Msg   *model.Message
+		Score int
+	}
+	rows := make([]scored, 0, len(msgs))
+	for _, msg := range msgs {
+		text := strings.ToLower(stripMentionsForTopics(semantic.NormalizeMessageText(msg)))
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		score := 0
+		for _, term := range terms {
+			if term != "" && strings.Contains(text, term) {
+				score++
+			}
+		}
+		if score > 0 {
+			rows = append(rows, scored{Msg: msg, Score: score})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Score == rows[j].Score {
+			return rows[i].Msg.Time.Before(rows[j].Msg.Time)
+		}
+		return rows[i].Score > rows[j].Score
+	})
+	if len(rows) > maxRows {
+		rows = rows[:maxRows]
+	}
+	selected := make([]*model.Message, 0, len(rows))
+	for _, row := range rows {
+		selected = append(selected, row.Msg)
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].Time.Before(selected[j].Time) })
+	return selected
+}
+
+func selectDashboardSummaryMessagesByInteraction(msgs []*model.Message, maxRows int) []*model.Message {
+	if maxRows <= 0 {
+		maxRows = 200
+	}
+	type scored struct {
+		Msg   *model.Message
+		Score int
+	}
+	rows := make([]scored, 0, len(msgs))
+	for i, msg := range msgs {
+		if strings.TrimSpace(semantic.NormalizeMessageText(msg)) == "" {
+			continue
+		}
+		score := 0
+		senders := map[string]struct{}{}
+		for j := i - 8; j <= i+8; j++ {
+			if j < 0 || j >= len(msgs) || msgs[j] == nil {
+				continue
+			}
+			if msg.Time.Sub(msgs[j].Time) > 10*time.Minute || msgs[j].Time.Sub(msg.Time) > 10*time.Minute {
+				continue
+			}
+			score++
+			sender := strings.TrimSpace(pickText(msgs[j].SenderID, msgs[j].Sender, msgs[j].SenderName))
+			if sender != "" {
+				senders[sender] = struct{}{}
+			}
+		}
+		score += len(senders) * 2
+		rows = append(rows, scored{Msg: msg, Score: score})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Score == rows[j].Score {
+			return rows[i].Msg.Time.Before(rows[j].Msg.Time)
+		}
+		return rows[i].Score > rows[j].Score
+	})
+	if len(rows) > maxRows {
+		rows = rows[:maxRows]
+	}
+	selected := make([]*model.Message, 0, len(rows))
+	for _, row := range rows {
+		selected = append(selected, row.Msg)
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].Time.Before(selected[j].Time) })
+	return selected
+}
+
+type dashboardSummaryPreview struct {
+	MessageCount  int              `json:"message_count" yaml:"message_count"`
+	ActiveSenders int              `json:"active_senders" yaml:"active_senders"`
+	TopTopics     []map[string]any `json:"top_topics" yaml:"top_topics"`
+	TopSenders    []map[string]any `json:"top_senders" yaml:"top_senders"`
+}
+
+func buildDashboardSummaryPreview(msgs []*model.Message, topics []map[string]any, topN int) dashboardSummaryPreview {
+	if topN <= 0 {
+		topN = 10
+	}
+	senders := map[string]struct{}{}
+	senderNames := map[string]string{}
+	senderCounts := map[string]int{}
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		id := strings.TrimSpace(pickText(msg.SenderID, msg.Sender, msg.SenderName))
+		if id == "" {
+			continue
+		}
+		senders[id] = struct{}{}
+		senderCounts[id]++
+		if name := strings.TrimSpace(pickText(msg.SenderName, msg.Sender, msg.SenderID)); name != "" {
+			senderNames[id] = name
+		}
+	}
+	type kv struct {
+		Key string
+		Val int
+	}
+	rows := make([]kv, 0, len(senderCounts))
+	for k, v := range senderCounts {
+		rows = append(rows, kv{k, v})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Val == rows[j].Val {
+			return rows[i].Key < rows[j].Key
+		}
+		return rows[i].Val > rows[j].Val
+	})
+	if len(rows) > topN {
+		rows = rows[:topN]
+	}
+	topSenders := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		topSenders = append(topSenders, map[string]any{
+			"sender":    pickText(senderNames[row.Key], row.Key),
+			"sender_id": row.Key,
+			"count":     row.Val,
+		})
+	}
+	topicsOut := firstN(topics, topN)
+	return dashboardSummaryPreview{
+		MessageCount:  len(msgs),
+		ActiveSenders: len(senders),
+		TopTopics:     topicsOut,
+		TopSenders:    topSenders,
+	}
+}
+
+func dashboardSummaryCacheKey(chat, window, sample string, start, end time.Time, msgs []*model.Message) string {
+	lastUnix := int64(0)
+	lastSeq := int64(0)
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		if ts := msg.Time.UnixNano(); ts > lastUnix {
+			lastUnix = ts
+		}
+		if msg.Seq > lastSeq {
+			lastSeq = msg.Seq
+		}
+	}
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d|%d", chat, window, normalizeDashboardSampleStrategy(sample), start.Unix(), end.Unix(), len(msgs), lastUnix, lastSeq)
+}
+
+func dashboardSummaryCacheKeyForConfig(chat, window, sample string, start, end time.Time, msgs []*model.Message, cfg conf.SemanticConfig) string {
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	base := dashboardSummaryCacheKey(chat, window, sample, start, end, msgs)
+	return fmt.Sprintf("%s|provider=%s|model=%s|prompt=%s|summary_tokens=%d|think=false",
+		base,
+		strings.TrimSpace(cfg.ChatProvider),
+		strings.TrimSpace(cfg.ChatModel),
+		dashboardSummaryPromptVersion,
+		semantic.SummaryChatMaxTokens,
+	)
 }
 
 func sampleMessagesEvenly(items []*model.Message, limit int) []*model.Message {
@@ -2661,6 +4392,8 @@ func parseSemanticWindow(raw string) (string, string, time.Time, time.Time) {
 	case "yesterday":
 		label, start, end := yesterdayWindow()
 		return "yesterday", label, start, end
+	case "3d":
+		return "3d", "近3天", todayStart.AddDate(0, 0, -2), now
 	case "7d", "week":
 		return "7d", "近7天", todayStart.AddDate(0, 0, -6), now
 	case "30d", "month", "1m":
@@ -2730,6 +4463,42 @@ func summarizeDailyMessages(msgs []*model.Message, start, end time.Time) []map[s
 	return resp
 }
 
+func fillDailyMessageCounts(counts []wcdbapi.DailyMessageCount, start, end time.Time) []map[string]any {
+	existing := map[string]int64{}
+	for _, item := range counts {
+		day := strings.TrimSpace(item.Date)
+		if day == "" {
+			continue
+		}
+		existing[day] += item.Count
+	}
+	if !start.IsZero() && !end.IsZero() {
+		loc := start.Location()
+		cur := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, loc)
+		last := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, loc)
+		if last.Sub(cur) > 370*24*time.Hour {
+			last = cur.AddDate(0, 0, 370)
+		}
+		out := make([]map[string]any, 0, int(last.Sub(cur).Hours()/24)+1)
+		for !cur.After(last) {
+			day := cur.Format("2006-01-02")
+			out = append(out, map[string]any{"date": day, "count": existing[day]})
+			cur = cur.AddDate(0, 0, 1)
+		}
+		return out
+	}
+	out := make([]map[string]any, 0, len(existing))
+	days := make([]string, 0, len(existing))
+	for day := range existing {
+		days = append(days, day)
+	}
+	sort.Strings(days)
+	for _, day := range days {
+		out = append(out, map[string]any{"date": day, "count": existing[day]})
+	}
+	return out
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a
@@ -2783,6 +4552,22 @@ func (s *Service) summarizeSemanticWithTimeout(ctx context.Context, title string
 	sumCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return s.semantic.Summarize(sumCtx, title, raw)
+}
+
+func (s *Service) summarizeSemanticStreamWithTimeout(ctx context.Context, title string, payload any, timeout time.Duration, onDelta func(string) error) (string, error) {
+	if s.semantic == nil {
+		return "", nil
+	}
+	raw := toJSONString(payload)
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	sumCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return s.semantic.SummarizeStream(sumCtx, title, raw, onDelta)
 }
 
 func firstN[T any](items []T, n int) []T {
@@ -3441,8 +5226,9 @@ type statsCountByType struct {
 }
 
 type statsCountBySender struct {
-	Sender string `json:"sender" yaml:"sender"`
-	Count  int64  `json:"count" yaml:"count"`
+	Sender   string `json:"sender" yaml:"sender"`
+	SenderID string `json:"sender_id,omitempty" yaml:"sender_id,omitempty"`
+	Count    int64  `json:"count" yaml:"count"`
 }
 
 type statsCountByHour struct {
@@ -3459,6 +5245,7 @@ type statsResponse struct {
 	SentCount        int                  `json:"sent_count" yaml:"sent_count"`
 	ReceivedCount    int                  `json:"received_count" yaml:"received_count"`
 	ActiveSenders    int                  `json:"active_senders" yaml:"active_senders"`
+	ActiveSenderIDs  []string             `json:"active_sender_ids" yaml:"active_sender_ids"`
 	ActiveDays       int                  `json:"active_days" yaml:"active_days"`
 	FirstMessageTime int64                `json:"first_message_time" yaml:"first_message_time"`
 	LastMessageTime  int64                `json:"last_message_time" yaml:"last_message_time"`
@@ -4212,6 +5999,7 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 		errors.Err(c, errors.InvalidArg("chat"))
 		return
 	}
+	chat = s.resolveStatsChat(chat)
 	start, end, _, err := parseSinceUntil(c.Query("time"), c.Query("since"), c.Query("until"))
 	if err != nil {
 		errors.Err(c, err)
@@ -4224,6 +6012,19 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 	}
 	if !end.IsZero() {
 		untilUnix = end.Unix()
+	}
+	cacheKey := fmt.Sprintf("stats:%s:%d:%d:%s", chat, sinceUnix, untilUnix, rawTime)
+	if cached, ok := s.getStatsCache(cacheKey); ok {
+		writeByFormat(c, cached, format)
+		return
+	}
+	if stats, err := s.db.GetMessageStats(start, end, chat); err == nil {
+		payload := s.buildStatsResponseFromAggregate(chat, rawTime, sinceUnix, untilUnix, stats)
+		s.setStatsCache(cacheKey, statsResponseGinH(payload), 2*time.Minute)
+		writeByFormat(c, payload, format)
+		return
+	} else {
+		log.Debug().Err(err).Str("chat", chat).Msg("fast stats unavailable, falling back to message scan")
 	}
 	msgs, err := s.db.GetMessages(start, end, chat, "", "", 0, 0)
 	if err != nil {
@@ -4259,13 +6060,13 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 			lastMessageTime = ts
 		}
 		if m.IsChatRoom {
-			sender := m.SenderName
-			if sender == "" {
-				sender = m.Sender
+			senderID := strings.TrimSpace(m.SenderID)
+			if senderID == "" {
+				senderID = strings.TrimSpace(m.Sender)
 			}
-			topSenders[sender]++
-			if strings.TrimSpace(sender) != "" {
-				activeSenders[sender] = struct{}{}
+			if senderID != "" {
+				topSenders[senderID]++
+				activeSenders[senderID] = struct{}{}
 			}
 		}
 		h := m.Time.Hour()
@@ -4276,14 +6077,6 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 		typeRows = append(typeRows, statsCountByType{Type: t, Count: n})
 	}
 	sort.Slice(typeRows, func(i, j int) bool { return typeRows[i].Count > typeRows[j].Count })
-	senderRows := make([]statsCountBySender, 0, len(topSenders))
-	for sdr, n := range topSenders {
-		senderRows = append(senderRows, statsCountBySender{Sender: sdr, Count: n})
-	}
-	sort.Slice(senderRows, func(i, j int) bool { return senderRows[i].Count > senderRows[j].Count })
-	if len(senderRows) > 10 {
-		senderRows = senderRows[:10]
-	}
 	username := chat
 	display := chat
 	chatType := "private"
@@ -4306,6 +6099,25 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 		if display == chat && msgs[0].TalkerName != "" {
 			display = msgs[0].TalkerName
 		}
+	}
+	activeSenderIDs := make([]string, 0, len(activeSenders))
+	for senderID := range activeSenders {
+		activeSenderIDs = append(activeSenderIDs, senderID)
+	}
+	sort.Strings(activeSenderIDs)
+	senderStats := make([]wcdbapi.MessageSenderStat, 0, len(topSenders))
+	for senderID, count := range topSenders {
+		senderStats = append(senderStats, wcdbapi.MessageSenderStat{Sender: senderID, Count: count})
+	}
+	sort.Slice(senderStats, func(i, j int) bool {
+		if senderStats[i].Count == senderStats[j].Count {
+			return senderStats[i].Sender < senderStats[j].Sender
+		}
+		return senderStats[i].Count > senderStats[j].Count
+	})
+	senderRows := buildStatsSenderRows(senderStats, s.statsSenderDisplayResolver(username))
+	if len(senderRows) > 10 {
+		senderRows = senderRows[:10]
 	}
 	queryRangeLabel := "全部时间"
 	if !strings.EqualFold(rawTime, "all") {
@@ -4334,6 +6146,7 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 		SentCount:        sentCount,
 		ReceivedCount:    receivedCount,
 		ActiveSenders:    len(activeSenders),
+		ActiveSenderIDs:  activeSenderIDs,
 		ActiveDays:       len(activeDaysSet),
 		FirstMessageTime: firstMessageTime,
 		LastMessageTime:  lastMessageTime,
@@ -4345,6 +6158,172 @@ func (s *Service) handleStatsCompat(c *gin.Context) {
 		ByHour:           hourRows,
 	}
 	writeByFormat(c, payload, format)
+}
+
+func (s *Service) buildStatsResponseFromAggregate(chat, rawTime string, sinceUnix, untilUnix int64, agg *wcdbapi.MessageStats) statsResponse {
+	if agg == nil {
+		agg = &wcdbapi.MessageStats{ByType: map[int64]int64{}}
+	}
+	username := chat
+	display := chat
+	chatType := classifyChatType(username)
+	if chatType == "group" {
+		if room, _ := s.db.GetChatRoom(username); room != nil {
+			if name := strings.TrimSpace(room.DisplayName()); name != "" {
+				display = name
+			}
+		}
+	} else {
+		if contact, _ := s.db.GetContact(username); contact != nil {
+			if name := strings.TrimSpace(contact.DisplayName()); name != "" {
+				display = name
+			}
+		}
+	}
+	typeRows := make([]statsCountByType, 0, len(agg.ByType))
+	for t, n := range agg.ByType {
+		typeRows = append(typeRows, statsCountByType{Type: formatMessageType(t), Count: n})
+	}
+	sort.Slice(typeRows, func(i, j int) bool { return typeRows[i].Count > typeRows[j].Count })
+	senderRows := buildStatsSenderRows(agg.TopSenders, s.statsSenderDisplayResolver(username))
+	hourRows := make([]statsCountByHour, 0, 24)
+	for i := 0; i < 24; i++ {
+		hourRows = append(hourRows, statsCountByHour{Hour: i, Count: int(agg.ByHour[i])})
+	}
+	return statsResponse{
+		Chat:             display,
+		UserName:         username,
+		IsGroup:          chatType == "group",
+		ChatType:         chatType,
+		Total:            int(agg.Total),
+		SentCount:        int(agg.SentCount),
+		ReceivedCount:    int(agg.ReceivedCount),
+		ActiveSenders:    int(agg.ActiveSenders),
+		ActiveSenderIDs:  append([]string{}, agg.ActiveSenderIDs...),
+		ActiveDays:       int(agg.ActiveDays),
+		FirstMessageTime: agg.FirstMessageTime,
+		LastMessageTime:  agg.LastMessageTime,
+		QuerySince:       sinceUnix,
+		QueryUntil:       untilUnix,
+		QueryRangeLabel:  statsQueryRangeLabel(rawTime, sinceUnix, untilUnix),
+		ByType:           typeRows,
+		TopSenders:       senderRows,
+		ByHour:           hourRows,
+	}
+}
+
+func (s *Service) resolveStatsChat(chat string) string {
+	chat = strings.TrimSpace(chat)
+	if chat == "" || s == nil || s.db == nil {
+		return chat
+	}
+	return resolveStatsChatIdentifier(chat,
+		func(key string) (string, bool) {
+			room, err := s.db.GetChatRoom(key)
+			if err != nil || room == nil || strings.TrimSpace(room.Name) == "" {
+				return "", false
+			}
+			return strings.TrimSpace(room.Name), true
+		},
+		func(key string) (string, bool) {
+			contact, err := s.db.GetContact(key)
+			if err != nil || contact == nil || strings.TrimSpace(contact.UserName) == "" {
+				return "", false
+			}
+			return strings.TrimSpace(contact.UserName), true
+		},
+	)
+}
+
+func resolveStatsChatIdentifier(chat string, lookupRoom func(string) (string, bool), lookupContact func(string) (string, bool)) string {
+	chat = strings.TrimSpace(chat)
+	if chat == "" {
+		return ""
+	}
+	if lookupRoom != nil {
+		if username, ok := lookupRoom(chat); ok && strings.TrimSpace(username) != "" {
+			return strings.TrimSpace(username)
+		}
+	}
+	if lookupContact != nil {
+		if username, ok := lookupContact(chat); ok && strings.TrimSpace(username) != "" {
+			return strings.TrimSpace(username)
+		}
+	}
+	return chat
+}
+
+func (s *Service) statsSenderDisplayResolver(chat string) func(string) string {
+	var roomUsers map[string]string
+	if room, _ := s.db.GetChatRoom(chat); room != nil {
+		roomUsers = room.User2DisplayName
+	}
+	return func(senderID string) string {
+		senderID = strings.TrimSpace(senderID)
+		if senderID == "" {
+			return ""
+		}
+		if roomUsers != nil {
+			if display := strings.TrimSpace(roomUsers[senderID]); display != "" {
+				return display
+			}
+		}
+		if contact, _ := s.db.GetContact(senderID); contact != nil {
+			if display := strings.TrimSpace(contact.DisplayName()); display != "" {
+				return display
+			}
+		}
+		return ""
+	}
+}
+
+func buildStatsSenderRows(raw []wcdbapi.MessageSenderStat, displayName func(string) string) []statsCountBySender {
+	rows := make([]statsCountBySender, 0, len(raw))
+	for _, item := range raw {
+		senderID := strings.TrimSpace(item.Sender)
+		if senderID == "" {
+			continue
+		}
+		sender := senderID
+		if displayName != nil {
+			if display := strings.TrimSpace(displayName(senderID)); display != "" {
+				sender = display
+			}
+		}
+		rows = append(rows, statsCountBySender{
+			Sender:   sender,
+			SenderID: senderID,
+			Count:    item.Count,
+		})
+	}
+	return rows
+}
+
+func statsQueryRangeLabel(rawTime string, sinceUnix, untilUnix int64) string {
+	queryRangeLabel := "全部时间"
+	if !strings.EqualFold(rawTime, "all") {
+		switch {
+		case sinceUnix > 0 && untilUnix > 0:
+			queryRangeLabel = fmt.Sprintf("%s - %s", time.Unix(sinceUnix, 0).Format("2006-01-02 15:04"), time.Unix(untilUnix, 0).Format("2006-01-02 15:04"))
+		case sinceUnix > 0:
+			queryRangeLabel = fmt.Sprintf("自 %s 起", time.Unix(sinceUnix, 0).Format("2006-01-02 15:04"))
+		case untilUnix > 0:
+			queryRangeLabel = fmt.Sprintf("截至 %s", time.Unix(untilUnix, 0).Format("2006-01-02 15:04"))
+		}
+	}
+	return queryRangeLabel
+}
+
+func statsResponseGinH(payload statsResponse) gin.H {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return gin.H{}
+	}
+	var out gin.H
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return gin.H{}
+	}
+	return out
 }
 
 func (s *Service) handleFavoritesCompat(c *gin.Context) {
@@ -4664,37 +6643,13 @@ func (s *Service) handleContactsCompat(c *gin.Context) {
 		errors.Err(c, errors.InvalidArg("is_friend"))
 		return
 	}
-	fetchLimit, fetchOffset := q.Limit, q.Offset
-	if isFriendFilter != nil {
-		// Apply friend filter before pagination.
-		fetchLimit, fetchOffset = 0, 0
-	}
-	list, err := s.db.GetContacts(q.Query, fetchLimit, fetchOffset)
+	list, err := s.db.GetContacts(q.Query, 0, 0)
 	if err != nil {
 		errors.Err(c, err)
 		return
 	}
-	out := make([]gin.H, 0, len(list.Items))
-	for _, ct := range list.Items {
-		if isFriendFilter != nil && ct.IsFriend != *isFriendFilter {
-			continue
-		}
-		display := ct.DisplayName()
-		if display == "" {
-			display = ct.UserName
-		}
-		out = append(out, gin.H{
-			"username":  ct.UserName,
-			"alias":     ct.Alias,
-			"remark":    ct.Remark,
-			"nickname":  ct.NickName,
-			"display":   display,
-			"is_friend": ct.IsFriend,
-		})
-	}
-	if isFriendFilter != nil {
-		out = paginateRows(out, q.Limit, q.Offset)
-	}
+	out := buildContactCompatRows(list.Items, isFriendFilter)
+	out = paginateRows(out, q.Limit, q.Offset)
 	writeByFormat(c, gin.H{"count": len(out), "contacts": out}, q.Format)
 }
 
@@ -4720,14 +6675,56 @@ func (s *Service) handleChatRoomsCompat(c *gin.Context) {
 		errors.Err(c, err)
 		return
 	}
-	out := make([]gin.H, 0, len(list.Items))
-	for _, room := range list.Items {
-		display := room.DisplayName()
+	out := buildChatRoomCompatRows(list.Items)
+	writeByFormat(c, gin.H{"count": len(out), "chatrooms": out}, q.Format)
+}
+
+func buildContactCompatRows(items []*model.Contact, isFriendFilter *bool) []gin.H {
+	out := make([]gin.H, 0, len(items))
+	for _, ct := range items {
+		if ct == nil {
+			continue
+		}
+		username := strings.TrimSpace(ct.UserName)
+		if username == "" || strings.HasSuffix(strings.ToLower(username), "@chatroom") {
+			continue
+		}
+		if isFriendFilter != nil && ct.IsFriend != *isFriendFilter {
+			continue
+		}
+		display := ct.DisplayName()
 		if display == "" {
-			display = room.Name
+			display = username
 		}
 		out = append(out, gin.H{
-			"name":       room.Name,
+			"username":  username,
+			"alias":     ct.Alias,
+			"remark":    ct.Remark,
+			"nickname":  ct.NickName,
+			"display":   display,
+			"is_friend": ct.IsFriend,
+		})
+	}
+	return out
+}
+
+func buildChatRoomCompatRows(items []*model.ChatRoom) []gin.H {
+	out := make([]gin.H, 0, len(items))
+	for _, room := range items {
+		if room == nil {
+			continue
+		}
+		username := strings.TrimSpace(room.Name)
+		if username == "" {
+			continue
+		}
+		display := room.DisplayName()
+		if display == "" {
+			display = username
+		}
+		out = append(out, gin.H{
+			"name":       username,
+			"username":   username,
 			"remark":     room.Remark,
 			"nickname":   room.NickName,
 			"display":    display,
@@ -4735,7 +6732,7 @@ func (s *Service) handleChatRoomsCompat(c *gin.Context) {
 			"user_count": len(room.Users),
 		})
 	}
-	writeByFormat(c, gin.H{"count": len(out), "chatrooms": out}, q.Format)
+	return out
 }
 
 func (s *Service) handleMedia(c *gin.Context, _type string) {

@@ -219,6 +219,62 @@ func (ds *DataSource) GetMessages(ctx context.Context, startTime, endTime time.T
 	return out, nil
 }
 
+func (ds *DataSource) GetMessageStats(ctx context.Context, startTime, endTime time.Time, talker string) (*wcdbapi.MessageStats, error) {
+	if talker == "" {
+		return nil, errors.ErrTalkerEmpty
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	since := int64(0)
+	until := int64(0)
+	if !startTime.IsZero() {
+		since = startTime.Unix()
+	}
+	if !endTime.IsZero() {
+		until = endTime.Unix()
+	}
+	return ds.client.GetMessageStatsInRange(talker, since, until)
+}
+
+func (ds *DataSource) GetMessageStatsForTalkers(ctx context.Context, startTime, endTime time.Time, talkers []string) (map[string]*wcdbapi.MessageStats, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	since := int64(0)
+	until := int64(0)
+	if !startTime.IsZero() {
+		since = startTime.Unix()
+	}
+	if !endTime.IsZero() {
+		until = endTime.Unix()
+	}
+	return ds.client.GetMessageStatsForTalkersInRange(talkers, since, until)
+}
+
+func (ds *DataSource) GetDailyMessageCountsForTalkers(ctx context.Context, startTime, endTime time.Time, talkers []string) ([]wcdbapi.DailyMessageCount, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+	since := int64(0)
+	until := int64(0)
+	if !startTime.IsZero() {
+		since = startTime.Unix()
+	}
+	if !endTime.IsZero() {
+		until = endTime.Unix()
+	}
+	return ds.client.GetDailyMessageCountsForTalkersInRange(talkers, since, until)
+}
+
 func (ds *DataSource) GetMessage(ctx context.Context, talker string, seq int64) (*model.Message, error) {
 	msgs, err := ds.GetMessages(ctx, time.Unix(0, 0), time.Now().Add(time.Hour), talker, "", "", 2000, 0)
 	if err != nil {
@@ -316,9 +372,7 @@ func (ds *DataSource) GetSessions(ctx context.Context, key string, limit, offset
 		}
 		items = append(items, s)
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].NOrder > items[j].NOrder
-	})
+	sortSessionsStable(items)
 	if offset > len(items) {
 		return []*model.Session{}, nil
 	}
@@ -329,6 +383,18 @@ func (ds *DataSource) GetSessions(ctx context.Context, key string, limit, offset
 		items = items[:limit]
 	}
 	return items, nil
+}
+
+func sortSessionsStable(items []*model.Session) {
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i] == nil || items[j] == nil {
+			return items[j] != nil
+		}
+		if items[i].NOrder == items[j].NOrder {
+			return items[i].UserName < items[j].UserName
+		}
+		return items[i].NOrder > items[j].NOrder
+	})
 }
 
 func (ds *DataSource) GetMedia(ctx context.Context, _type, key string) (*model.Media, error) {

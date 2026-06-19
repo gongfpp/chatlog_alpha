@@ -89,32 +89,33 @@ func (c *ServerConfig) GetSaveDecryptedMedia() bool {
 func (c *ServerConfig) GetSemanticConfig() *SemanticConfig {
 	if c.Semantic == nil {
 		c.Semantic = &SemanticConfig{
-			OllamaBaseURL:       DefaultOllamaBaseURL,
-			DeepSeekBaseURL:     DefaultDeepSeekBaseURL,
-			EmbeddingProvider:   ProviderOllama,
-			RerankProvider:      ProviderOllama,
-			ChatProvider:        ProviderGLM,
-			BaseURL:             DefaultGLMBaseURL,
-			EmbeddingModel:      DefaultOllamaEmbedding,
-			RerankModel:         DefaultOllamaRerank,
-			ChatModel:           DefaultGLMChat,
-			ChatMaxTokens:       DefaultSemanticMaxTokens,
-			ChatTemperature:     DefaultSemanticTemp,
-			EmbeddingDimension:  DefaultOllamaEmbeddingDim,
-			EnableRerank:        true,
-			EnableQA:            true,
-			EnableTopics:        true,
-			EnableProfiles:      true,
-			RealtimeIndex:       true,
-			IndexWorkers:        DefaultSemanticWorkers,
-			RecallK:             DefaultSemanticRecallK,
-			TopN:                DefaultSemanticTopN,
-			SimilarityThreshold: DefaultSemanticThreshold,
+			OllamaBaseURL:         DefaultOllamaBaseURL,
+			DeepSeekBaseURL:       DefaultDeepSeekBaseURL,
+			EmbeddingProvider:     ProviderOllama,
+			RerankProvider:        ProviderOllama,
+			ChatProvider:          ProviderGLM,
+			BaseURL:               DefaultGLMBaseURL,
+			EmbeddingModel:        DefaultOllamaEmbedding,
+			RerankModel:           DefaultOllamaRerank,
+			ChatModel:             DefaultGLMChat,
+			ChatMaxTokens:         DefaultSemanticMaxTokens,
+			ChatTemperature:       DefaultSemanticTemp,
+			EmbeddingDimension:    DefaultOllamaEmbeddingDim,
+			EnableRerank:          true,
+			EnableQA:              true,
+			EnableTopics:          true,
+			EnableProfiles:        true,
+			RealtimeIndex:         true,
+			IndexWorkers:          DefaultSemanticWorkers,
+			ScopeTopGroups:        DefaultSemanticScopeTopGroups,
+			SummaryTimeoutSeconds: DefaultSemanticSummaryTimeoutSeconds,
+			RecallK:               DefaultSemanticRecallK,
+			TopN:                  DefaultSemanticTopN,
+			SimilarityThreshold:   DefaultSemanticThreshold,
 		}
 	}
 	norm := NormalizeSemanticConfig(*c.Semantic)
 	norm.Enabled = true
-	norm.EnableRerank = true
 	norm.EnableQA = true
 	norm.EnableTopics = true
 	norm.EnableProfiles = true
@@ -126,7 +127,6 @@ func (c *ServerConfig) GetSemanticConfig() *SemanticConfig {
 func (c *ServerConfig) SetSemanticConfig(cfg SemanticConfig) {
 	norm := NormalizeSemanticConfig(cfg)
 	norm.Enabled = true
-	norm.EnableRerank = true
 	norm.EnableQA = true
 	norm.EnableTopics = true
 	norm.EnableProfiles = true

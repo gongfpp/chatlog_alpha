@@ -24,14 +24,17 @@ const (
 	realtimeSessionScanLimit   = 200
 	realtimeMessageScanLimit   = 100
 	historySessionScanLimit    = 500
+	scopeSessionScanLimit      = 5000
 	historyMessageBatchSize    = 300
 	contextBeforeCount         = 5
 	contextAfterCount          = 2
 	chunkMessageCount          = 40
 	chunkMaxGap                = 30 * time.Minute
+	topGroupScopeTTL           = 10 * time.Minute
 	defaultGraphWorkers        = 1
 	defaultGraphEnqueueWorkers = 1
 	maxGraphWorkers            = 12
+	scopeOverrideMetaKey       = "scope_override"
 )
 
 var (
@@ -59,6 +62,10 @@ type Manager struct {
 	runStartedDone int
 	workers        int
 	enqueueWorkers int
+	scopeMu        sync.Mutex
+	scopeTalkers   map[string]struct{}
+	scopeLimit     int
+	scopeLoadedAt  time.Time
 	wake           chan struct{}
 	stop           chan struct{}
 	stopOnce       sync.Once
@@ -291,6 +298,11 @@ func (m *Manager) processBatch(ctx context.Context, items []SourceRecord, worker
 			for rec := range jobs {
 				if ctx.Err() != nil {
 					_ = m.store.MarkSource(rec.ID, "pending", "")
+					continue
+				}
+				if m.shouldSkipSourceByScope(ctx, rec) {
+					_ = m.store.MarkSource(rec.ID, "done", "")
+					m.setError(nil)
 					continue
 				}
 				if shouldSkipGraphSource(rec) {
@@ -654,6 +666,10 @@ func (m *Manager) IngestEvent(ctx context.Context, item IngestEvent) (int64, err
 }
 
 func (m *Manager) Rebuild(ctx context.Context, reset bool) error {
+	return m.RebuildScoped(ctx, reset, nil)
+}
+
+func (m *Manager) RebuildScoped(ctx context.Context, reset bool, talkers []string) error {
 	if !m.chatReady() {
 		return fmt.Errorf("chat model is not configured")
 	}
@@ -665,8 +681,29 @@ func (m *Manager) Rebuild(ctx context.Context, reset bool) error {
 	if m.db == nil {
 		return fmt.Errorf("database unavailable")
 	}
-	go m.enqueueAllMessages(context.Background(), true)
+	scope := NormalizeTalkerScope(talkers)
+	m.invalidateTopGroupScope()
+	go m.enqueueAllMessages(context.Background(), len(scope) == 0, scope)
 	return nil
+}
+
+func NormalizeTalkerScope(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			talker := strings.TrimSpace(part)
+			if talker == "" {
+				continue
+			}
+			if _, ok := seen[talker]; ok {
+				continue
+			}
+			seen[talker] = struct{}{}
+			out = append(out, talker)
+		}
+	}
+	return out
 }
 
 func (m *Manager) chatReady() bool {
@@ -677,6 +714,126 @@ func (m *Manager) chatReady() bool {
 	return cfg != nil && cfg.Enabled && conf.SemanticChatReady(*cfg)
 }
 
+func (m *Manager) scopeTopGroups() int {
+	if m == nil || m.conf == nil || m.conf.GetSemanticConfig() == nil {
+		return conf.DefaultSemanticScopeTopGroups
+	}
+	cfg := conf.NormalizeSemanticConfig(*m.conf.GetSemanticConfig())
+	return cfg.ScopeTopGroups
+}
+
+func (m *Manager) invalidateTopGroupScope() {
+	if m == nil {
+		return
+	}
+	m.scopeMu.Lock()
+	m.scopeTalkers = nil
+	m.scopeLoadedAt = time.Time{}
+	m.scopeLimit = 0
+	m.scopeMu.Unlock()
+}
+
+func (m *Manager) currentTopGroupScope(ctx context.Context) (map[string]struct{}, bool) {
+	if m == nil || m.db == nil {
+		return nil, false
+	}
+	limit := m.scopeTopGroups()
+	if limit <= 0 {
+		return nil, false
+	}
+	now := time.Now()
+	m.scopeMu.Lock()
+	if m.scopeTalkers != nil && m.scopeLimit == limit && !m.scopeLoadedAt.IsZero() && now.Sub(m.scopeLoadedAt) < topGroupScopeTTL {
+		out := copyTalkerSet(m.scopeTalkers)
+		m.scopeMu.Unlock()
+		return out, true
+	}
+	m.scopeMu.Unlock()
+
+	sessions, err := m.db.GetSessions("", scopeSessionScanLimit, 0)
+	if err != nil || sessions == nil {
+		if err != nil {
+			log.Debug().Err(err).Msg("temporal graph top group sessions unavailable")
+		}
+		return nil, false
+	}
+	talkers, scoped := m.selectTopGroupTalkers(ctx, sessions.Items, limit)
+	if !scoped {
+		return nil, false
+	}
+	set := makeTalkerSet(talkers)
+	m.scopeMu.Lock()
+	m.scopeTalkers = copyTalkerSet(set)
+	m.scopeLoadedAt = now
+	m.scopeLimit = limit
+	m.scopeMu.Unlock()
+	return set, true
+}
+
+func (m *Manager) selectTopGroupTalkers(ctx context.Context, sessions []*model.Session, limit int) ([]string, bool) {
+	if limit <= 0 {
+		return nil, false
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false
+	}
+	candidates := semantic.GroupTalkersFromSessions(sessions)
+	if len(candidates) == 0 {
+		return nil, true
+	}
+	stats, err := m.db.GetMessageStatsForTalkers(time.Time{}, time.Time{}, candidates)
+	if err == nil {
+		return semantic.SelectTopGroupTalkers(sessions, stats, limit), true
+	}
+	log.Debug().Err(err).Msg("temporal graph top group stats unavailable, falling back to session order")
+	return semantic.SelectTopGroupTalkers(sessions, nil, limit), true
+}
+
+func makeTalkerSet(talkers []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(talkers))
+	for _, talker := range talkers {
+		talker = strings.TrimSpace(talker)
+		if talker == "" {
+			continue
+		}
+		out[talker] = struct{}{}
+	}
+	return out
+}
+
+func copyTalkerSet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for talker := range in {
+		out[talker] = struct{}{}
+	}
+	return out
+}
+
+func talkerAllowedByScope(talker string, scope map[string]struct{}, scoped bool) bool {
+	if !scoped {
+		return true
+	}
+	_, ok := scope[strings.TrimSpace(talker)]
+	return ok
+}
+
+func (m *Manager) shouldSkipSourceByScope(ctx context.Context, rec SourceRecord) bool {
+	switch rec.SourceType {
+	case "message", "message_chunk":
+	default:
+		return false
+	}
+	if rec.Metadata != nil && rec.Metadata[scopeOverrideMetaKey] == "1" {
+		return false
+	}
+	talker := strings.TrimSpace(rec.Talker)
+	if talker == "" {
+		return false
+	}
+	scope, scoped := m.currentTopGroupScope(ctx)
+	return !talkerAllowedByScope(talker, scope, scoped)
+}
+
 func (m *Manager) EnsureHistoryQueued(ctx context.Context) {
 	if m == nil || m.store == nil {
 		return
@@ -685,7 +842,7 @@ func (m *Manager) EnsureHistoryQueued(ctx context.Context) {
 		m.EnqueueRecentMessages(ctx)
 		return
 	}
-	go m.enqueueAllMessages(ctx, true)
+	go m.enqueueAllMessages(ctx, true, nil)
 }
 
 func (m *Manager) EnqueueRecentMessages(ctx context.Context) {
@@ -705,6 +862,7 @@ func (m *Manager) EnqueueRecentMessages(ctx context.Context) {
 		}
 		return
 	}
+	scope, scoped := m.currentTopGroupScope(ctx)
 	now := time.Now()
 	anyQueued := false
 	for _, sess := range sessions.Items {
@@ -712,6 +870,9 @@ func (m *Manager) EnqueueRecentMessages(ctx context.Context) {
 			return
 		}
 		if sess == nil || strings.TrimSpace(sess.UserName) == "" {
+			continue
+		}
+		if !talkerAllowedByScope(sess.UserName, scope, scoped) {
 			continue
 		}
 		lastSeq := m.lastMessageSeq(sess.UserName)
@@ -745,7 +906,7 @@ func (m *Manager) EnqueueRecentMessages(ctx context.Context) {
 			if shouldSkipGraphMessageContent(content, msg.Type) {
 				continue
 			}
-			if _, _, err := m.store.UpsertSource(messageToSource(msg, msgs, participants)); err != nil {
+			if _, _, err := m.store.UpsertSource(messageToSource(msg, msgs, participants, false)); err != nil {
 				log.Debug().Err(err).Str("talker", msg.Talker).Int64("seq", msg.Seq).Msg("temporal graph realtime enqueue failed")
 				continue
 			}
@@ -774,10 +935,11 @@ func messageSeqMetaKey(talker string) string {
 	return "message_seq:" + talker
 }
 
-func (m *Manager) enqueueAllMessages(ctx context.Context, markComplete bool) {
+func (m *Manager) enqueueAllMessages(ctx context.Context, markComplete bool, talkers []string) {
 	if m == nil || m.db == nil || m.store == nil {
 		return
 	}
+	scope := NormalizeTalkerScope(talkers)
 	m.mu.Lock()
 	if m.enqueuing || m.paused {
 		m.mu.Unlock()
@@ -790,7 +952,7 @@ func (m *Manager) enqueueAllMessages(ctx context.Context, markComplete bool) {
 		m.enqueuing = false
 		m.mu.Unlock()
 	}()
-	if err := m.enqueueHistory(ctx); err != nil {
+	if err := m.enqueueHistory(ctx, scope, len(scope) > 0); err != nil {
 		if isDatabaseNotReady(err) {
 			m.setError(nil)
 			log.Debug().Err(err).Msg("temporal graph history enqueue deferred until database is ready")
@@ -800,21 +962,15 @@ func (m *Manager) enqueueAllMessages(ctx context.Context, markComplete bool) {
 		log.Debug().Err(err).Msg("temporal graph history enqueue failed")
 		return
 	}
-	if markComplete {
+	if markComplete && len(scope) == 0 {
 		_ = m.store.SetMeta("history_queued", "1")
 		_ = m.store.SetMeta("history_queued_at", time.Now().Format(time.RFC3339))
 	}
 	m.signal()
 }
 
-func (m *Manager) enqueueHistory(ctx context.Context) error {
-	sessions, err := m.db.GetSessions("", historySessionScanLimit, 0)
-	if err != nil {
-		return err
-	}
-	if sessions == nil {
-		return nil
-	}
+func (m *Manager) enqueueHistory(ctx context.Context, scopedTalkers []string, forceScope bool) error {
+	scope := NormalizeTalkerScope(scopedTalkers)
 	talkers := make(chan string)
 	workers := clampInt(m.enqueueWorkers, 1, maxGraphWorkers)
 	var wg sync.WaitGroup
@@ -839,21 +995,39 @@ func (m *Manager) enqueueHistory(ctx context.Context) error {
 					setFirstErr(ctx.Err())
 					continue
 				}
-				if err := m.enqueueTalkerHistory(ctx, talker); err != nil {
+				if err := m.enqueueTalkerHistory(ctx, talker, forceScope); err != nil {
 					setFirstErr(err)
 					log.Debug().Err(err).Str("talker", talker).Msg("temporal graph talker history enqueue failed")
 				}
 			}
 		}()
 	}
-	for _, sess := range sessions.Items {
-		if ctx.Err() != nil {
-			break
+	if len(scope) > 0 {
+		for _, talker := range scope {
+			if ctx.Err() != nil {
+				break
+			}
+			talkers <- talker
 		}
-		if sess == nil || strings.TrimSpace(sess.UserName) == "" {
-			continue
+	} else {
+		sessions, err := m.db.GetSessions("", scopeSessionScanLimit, 0)
+		if err != nil {
+			close(talkers)
+			wg.Wait()
+			return err
 		}
-		talkers <- sess.UserName
+		if sessions != nil {
+			selected, scoped := m.selectTopGroupTalkers(ctx, sessions.Items, m.scopeTopGroups())
+			if !scoped {
+				selected = nil
+			}
+			for _, talker := range selected {
+				if ctx.Err() != nil {
+					break
+				}
+				talkers <- talker
+			}
+		}
 	}
 	close(talkers)
 	wg.Wait()
@@ -863,7 +1037,7 @@ func (m *Manager) enqueueHistory(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (m *Manager) enqueueTalkerHistory(ctx context.Context, talker string) error {
+func (m *Manager) enqueueTalkerHistory(ctx context.Context, talker string, forceScope bool) error {
 	end := time.Now().Add(time.Minute)
 	start := time.Unix(0, 0)
 	maxSeq := m.lastMessageSeq(talker)
@@ -899,22 +1073,25 @@ func (m *Manager) enqueueTalkerHistory(ctx context.Context, talker string) error
 		if shouldSkipGraphMessageContent(content, msg.Type) {
 			continue
 		}
-		_, _, _ = m.store.UpsertSource(messageToSource(msg, allMsgs, participants))
+		_, _, _ = m.store.UpsertSource(messageToSource(msg, allMsgs, participants, forceScope))
 		if msg.Seq > maxSeq {
 			maxSeq = msg.Seq
 		}
 	}
-	m.enqueueSessionChunks(talker, allMsgs, participants)
+	m.enqueueSessionChunks(talker, allMsgs, participants, forceScope)
 	if maxSeq > 0 {
 		_ = m.store.SetMeta(messageSeqMetaKey(talker), fmt.Sprintf("%d", maxSeq))
 	}
 	return nil
 }
 
-func messageToSource(msg *model.Message, scope []*model.Message, participants []GraphParticipant) SourceRecord {
+func messageToSource(msg *model.Message, scope []*model.Message, participants []GraphParticipant, forceScope bool) SourceRecord {
 	content := messageGraphText(msg)
 	meta := map[string]string{
 		"msg_type": fmt.Sprintf("%d", msg.Type), "msg_sub_type": fmt.Sprintf("%d", msg.SubType),
+	}
+	if forceScope {
+		meta[scopeOverrideMetaKey] = "1"
 	}
 	return SourceRecord{
 		SourceID: fmt.Sprintf("%s:%d", msg.Talker, msg.Seq), SourceType: "message", EventType: fmt.Sprintf("message_%d", msg.Type),
@@ -1078,7 +1255,7 @@ func contextForMessage(target *model.Message, scope []*model.Message) []ContextM
 	return out
 }
 
-func (m *Manager) enqueueSessionChunks(talker string, msgs []*model.Message, participants []GraphParticipant) {
+func (m *Manager) enqueueSessionChunks(talker string, msgs []*model.Message, participants []GraphParticipant, forceScope bool) {
 	if len(msgs) == 0 {
 		return
 	}
@@ -1087,7 +1264,7 @@ func (m *Manager) enqueueSessionChunks(talker string, msgs []*model.Message, par
 		if len(chunk) == 0 {
 			return
 		}
-		rec := sessionChunkSource(talker, chunk, participants)
+		rec := sessionChunkSource(talker, chunk, participants, forceScope)
 		_, _, _ = m.store.UpsertSource(rec)
 		chunk = chunk[:0]
 	}
@@ -1106,7 +1283,7 @@ func (m *Manager) enqueueSessionChunks(talker string, msgs []*model.Message, par
 	flush()
 }
 
-func sessionChunkSource(talker string, msgs []*model.Message, participants []GraphParticipant) SourceRecord {
+func sessionChunkSource(talker string, msgs []*model.Message, participants []GraphParticipant, forceScope bool) SourceRecord {
 	first := msgs[0]
 	last := msgs[len(msgs)-1]
 	lines := make([]string, 0, len(msgs))
@@ -1127,6 +1304,13 @@ func sessionChunkSource(talker string, msgs []*model.Message, participants []Gra
 		lines = append(lines, line)
 		context = append(context, ContextMessage{Seq: msg.Seq, Time: msg.Time.Format("2006-01-02 15:04:05"), Sender: sender, Content: truncateRunes(text, 800), Role: "chunk"})
 	}
+	meta := map[string]string{
+		"start_seq": fmt.Sprintf("%d", first.Seq), "end_seq": fmt.Sprintf("%d", last.Seq),
+		"message_count": fmt.Sprintf("%d", len(msgs)),
+	}
+	if forceScope {
+		meta[scopeOverrideMetaKey] = "1"
+	}
 	return SourceRecord{
 		SourceID:   fmt.Sprintf("%s:%d:%d", talker, first.Seq, last.Seq),
 		SourceType: "message_chunk",
@@ -1134,11 +1318,8 @@ func sessionChunkSource(talker string, msgs []*model.Message, participants []Gra
 		Talker:     first.Talker, TalkerName: first.TalkerName, Sender: "", SenderName: "",
 		Title:   fmt.Sprintf("%s %s-%s 会话片段", first.TalkerName, first.Time.Format("2006-01-02 15:04"), last.Time.Format("15:04")),
 		Content: strings.Join(lines, "\n"), EventTime: first.Time,
-		Metadata: map[string]string{
-			"start_seq": fmt.Sprintf("%d", first.Seq), "end_seq": fmt.Sprintf("%d", last.Seq),
-			"message_count": fmt.Sprintf("%d", len(msgs)),
-		},
-		Context: context, Participants: participants,
+		Metadata: meta,
+		Context:  context, Participants: participants,
 	}
 }
 

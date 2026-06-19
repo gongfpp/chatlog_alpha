@@ -90,11 +90,59 @@ func TestDecodeExtractionIgnoresBracesInsideStrings(t *testing.T) {
 	}
 }
 
+func TestDecodeExtractionNormalizesBooleanVerified(t *testing.T) {
+	raw := `{
+		"entities": [],
+		"relations": [{
+			"subject": "Alice",
+			"predicate": "owns",
+			"object": "Project",
+			"verified": true,
+			"support_score": 0.9
+		}],
+		"events": [],
+		"facts": [{
+			"statement": "Unsupported claim",
+			"verified": false,
+			"support_score": 0.2
+		}]
+	}`
+
+	ext, err := decodeExtraction(raw)
+	if err != nil {
+		t.Fatalf("decodeExtraction returned error: %v", err)
+	}
+	if len(ext.Relations) != 1 || ext.Relations[0].Verified != "supported" {
+		t.Fatalf("relation verified = %#v, want supported", ext.Relations)
+	}
+	if len(ext.Facts) != 1 || ext.Facts[0].Verified != "unsupported" {
+		t.Fatalf("fact verified = %#v, want unsupported", ext.Facts)
+	}
+}
+
 func TestIsDatabaseNotReady(t *testing.T) {
 	if !isDatabaseNotReady(errors.New("database not ready")) {
 		t.Fatal("expected database not ready to match")
 	}
 	if isDatabaseNotReady(errors.New("database query failed")) {
 		t.Fatal("unexpected database not ready match")
+	}
+}
+
+func TestNormalizeTalkerScopeSplitsTrimsAndDeduplicates(t *testing.T) {
+	got := NormalizeTalkerScope([]string{
+		" room-a@chatroom ",
+		"room-b@chatroom, room-a@chatroom",
+		"",
+		"room-c@chatroom",
+	})
+	want := []string{"room-a@chatroom", "room-b@chatroom", "room-c@chatroom"}
+	if len(got) != len(want) {
+		t.Fatalf("NormalizeTalkerScope len = %d, want %d: %#v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("NormalizeTalkerScope[%d] = %q, want %q; all=%#v", i, got[i], want[i], got)
+		}
 	}
 }

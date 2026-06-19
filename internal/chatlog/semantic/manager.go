@@ -17,6 +17,7 @@ import (
 	"github.com/sjzar/chatlog/internal/chatlog/conf"
 	"github.com/sjzar/chatlog/internal/model"
 	"github.com/sjzar/chatlog/internal/wechatdb"
+	"github.com/sjzar/chatlog/internal/wechatdb/wcdbapi"
 )
 
 type ConfigProvider interface {
@@ -31,6 +32,10 @@ type DBSource interface {
 	GetMessages(start, end time.Time, talker string, sender string, keyword string, limit, offset int) ([]*model.Message, error)
 	GetContact(key string) (*model.Contact, error)
 	GetChatRoom(key string) (*model.ChatRoom, error)
+}
+
+type messageStatsBatchSource interface {
+	GetMessageStatsForTalkers(start, end time.Time, talkers []string) (map[string]*wcdbapi.MessageStats, error)
 }
 
 type SearchHit struct {
@@ -138,6 +143,8 @@ type Manager struct {
 	searchIncrementalError string
 }
 
+const SummaryChatMaxTokens = 512
+
 func NewManager(conf ConfigProvider, db DBSource) (*Manager, error) {
 	store, err := OpenStore(conf.GetWorkDir())
 	if err != nil {
@@ -176,6 +183,16 @@ func (m *Manager) Close() error {
 func (m *Manager) TestConnection(ctx context.Context, cfg conf.SemanticConfig) error {
 	cfg = conf.NormalizeSemanticConfig(cfg)
 	return m.client.Test(ctx, cfg)
+}
+
+func (m *Manager) TestConnectionCapability(ctx context.Context, cfg conf.SemanticConfig, target string) error {
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	return m.client.TestCapability(ctx, cfg, target)
+}
+
+func (m *Manager) OllamaHealth(ctx context.Context, cfg conf.SemanticConfig) OllamaHealthReport {
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	return m.client.OllamaHealth(ctx, cfg)
 }
 
 func (m *Manager) Status() IndexStatus {
@@ -264,7 +281,11 @@ func (m *Manager) Incremental(ctx context.Context) error {
 	}); err != nil {
 		m.mu.Lock()
 		m.status.LastIncrementalAt = time.Now().Format(time.RFC3339)
-		m.status.LastIncrementalError = err.Error()
+		if shouldRecordIncrementalError(m.status.Paused, err) {
+			m.status.LastIncrementalError = err.Error()
+		} else {
+			m.status.LastIncrementalError = ""
+		}
 		m.status.LastIncrementalAdded = 0
 		m.mu.Unlock()
 		return err
@@ -309,6 +330,13 @@ func (m *Manager) Pause() error {
 		cancel()
 	}
 	return nil
+}
+
+func shouldRecordIncrementalError(paused bool, err error) bool {
+	if err == nil {
+		return false
+	}
+	return !(paused && stderrors.Is(err, context.Canceled))
 }
 
 func (m *Manager) Resume(timeout time.Duration) error {
@@ -861,7 +889,7 @@ func (m *Manager) AnswerScoped(ctx context.Context, query string, talkers []stri
 	}
 	hits := compressEvidenceHits(m.expandEvidenceContext(search.Hits, cfg, 2, 2), topN)
 	evidence := buildEvidencePrompt(hits)
-	answer, err := m.client.Chat(ctx, cfg, buildAnswerMessages(query, evidence, history))
+	answer, err := m.client.ChatPhase(ctx, cfg, buildAnswerMessages(query, evidence, history), "qa")
 	if err != nil {
 		return "", hits, search, err
 	}
@@ -903,7 +931,7 @@ func (m *Manager) AnswerStreamScoped(ctx context.Context, query string, talkers 
 	}
 	hits := compressEvidenceHits(m.expandEvidenceContext(search.Hits, cfg, 2, 2), topN)
 	evidence := buildEvidencePrompt(hits)
-	err = m.client.ChatStream(ctx, cfg, buildAnswerMessages(query, evidence, history), onDelta)
+	err = m.client.ChatStreamPhase(ctx, cfg, buildAnswerMessages(query, evidence, history), onDelta, "qa")
 	if err != nil {
 		return hits, search, err
 	}
@@ -967,10 +995,47 @@ func (m *Manager) Summarize(ctx context.Context, title, data string) (string, er
 	if len([]rune(data)) > 12000 {
 		data = string([]rune(data)[:12000])
 	}
-	return m.client.Chat(ctx, cfg, []ChatMessage{
+	cfg = summaryChatConfig(cfg)
+	return m.client.ChatPhase(ctx, cfg, []ChatMessage{
 		{Role: "system", Content: "你是本地微信聊天记录分析助手。请基于给定统计数据做简洁中文分析，不要编造统计中没有的信息。"},
 		{Role: "user", Content: fmt.Sprintf("%s\n\n统计数据：\n%s\n\n请输出：1. 主要结论；2. 值得关注的变化；3. 使用提醒。", title, data)},
-	})
+	}, "summary")
+}
+
+func (m *Manager) SummarizeStream(ctx context.Context, title, data string, onDelta func(string) error) (string, error) {
+	cfg := m.currentConfig()
+	if !cfg.Enabled {
+		return "", fmt.Errorf("semantic is disabled")
+	}
+	title = strings.TrimSpace(title)
+	data = strings.TrimSpace(data)
+	if data == "" {
+		return "", nil
+	}
+	if len([]rune(data)) > 12000 {
+		data = string([]rune(data)[:12000])
+	}
+	cfg = summaryChatConfig(cfg)
+	var full strings.Builder
+	err := m.client.ChatStreamPhase(ctx, cfg, []ChatMessage{
+		{Role: "system", Content: "You are a local WeChat chat log analysis assistant. Write concise Chinese analysis only from the provided statistics."},
+		{Role: "user", Content: fmt.Sprintf("%s\n\nStatistics JSON:\n%s\n\nOutput concise Chinese Markdown summary with conclusions, notable changes, and usage notes. Do not invent facts that are not in the statistics.", title, data)},
+	}, func(delta string) error {
+		full.WriteString(delta)
+		if onDelta != nil {
+			return onDelta(delta)
+		}
+		return nil
+	}, "summary")
+	return strings.TrimSpace(full.String()), err
+}
+
+func summaryChatConfig(cfg conf.SemanticConfig) conf.SemanticConfig {
+	cfg.ChatThinking = false
+	if cfg.ChatMaxTokens <= 0 || cfg.ChatMaxTokens > SummaryChatMaxTokens {
+		cfg.ChatMaxTokens = SummaryChatMaxTokens
+	}
+	return cfg
 }
 
 func (m *Manager) PlanJSON(ctx context.Context, prompt string) (string, error) {
@@ -1020,22 +1085,7 @@ func (m *Manager) buildAll(ctx context.Context, cfg conf.SemanticConfig, mode st
 		return nil
 	}
 
-	talkers := make([]string, 0, len(sessions.Items))
-	seen := map[string]struct{}{}
-	for _, sess := range sessions.Items {
-		if sess == nil {
-			continue
-		}
-		talker := strings.TrimSpace(sess.UserName)
-		if talker == "" {
-			continue
-		}
-		if _, ok := seen[talker]; ok {
-			continue
-		}
-		seen[talker] = struct{}{}
-		talkers = append(talkers, talker)
-	}
+	talkers := m.selectBuildTalkers(sessions.Items, cfg)
 	if len(talkers) == 0 {
 		return nil
 	}
@@ -1197,14 +1247,30 @@ sendLoop:
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.buildEntities(ctx, cfg); err != nil {
+	if err := m.buildEntities(ctx, cfg, talkers); err != nil {
 		log.Debug().Err(err).Msg("semantic build entity index failed")
 	}
 	return nil
 }
 
-func (m *Manager) buildEntities(ctx context.Context, cfg conf.SemanticConfig) error {
-	entities, err := m.collectEntityRecords()
+func (m *Manager) selectBuildTalkers(sessions []*model.Session, cfg conf.SemanticConfig) []string {
+	cfg = conf.NormalizeSemanticConfig(cfg)
+	candidates := GroupTalkersFromSessions(sessions)
+	if len(candidates) == 0 {
+		return nil
+	}
+	if statsSource, ok := m.db.(messageStatsBatchSource); ok {
+		stats, err := statsSource.GetMessageStatsForTalkers(time.Time{}, time.Time{}, candidates)
+		if err == nil {
+			return SelectTopGroupTalkers(sessions, stats, cfg.ScopeTopGroups)
+		}
+		log.Debug().Err(err).Msg("semantic top group stats unavailable, falling back to session order")
+	}
+	return SelectTopGroupTalkers(sessions, nil, cfg.ScopeTopGroups)
+}
+
+func (m *Manager) buildEntities(ctx context.Context, cfg conf.SemanticConfig, scopedTalkers []string) error {
+	entities, err := m.collectEntityRecords(scopedTalkers)
 	if err != nil {
 		return err
 	}
@@ -1250,9 +1316,11 @@ func (m *Manager) buildEntities(ctx context.Context, cfg conf.SemanticConfig) er
 	return nil
 }
 
-func (m *Manager) collectEntityRecords() ([]entityRecord, error) {
+func (m *Manager) collectEntityRecords(scopedTalkers []string) ([]entityRecord, error) {
 	out := make([]entityRecord, 0, 4096)
 	seen := map[string]struct{}{}
+	roomScope := stringSet(scopedTalkers)
+	roomScoped := len(roomScope) > 0
 	add := func(kind, username, display, scope string, aliases []string) {
 		username = strings.TrimSpace(username)
 		display = strings.TrimSpace(display)
@@ -1294,6 +1362,11 @@ func (m *Manager) collectEntityRecords() ([]entityRecord, error) {
 			if room == nil || strings.TrimSpace(room.Name) == "" {
 				continue
 			}
+			if roomScoped {
+				if _, ok := roomScope[strings.TrimSpace(room.Name)]; !ok {
+					continue
+				}
+			}
 			roomDisplay := room.DisplayName()
 			add("chatroom", room.Name, roomDisplay, "", []string{room.Remark, room.NickName})
 			for _, user := range room.Users {
@@ -1306,6 +1379,18 @@ func (m *Manager) collectEntityRecords() ([]entityRecord, error) {
 		}
 	}
 	return out, nil
+}
+
+func stringSet(items []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		out[item] = struct{}{}
+	}
+	return out
 }
 
 func compactUniqueStrings(items ...string) []string {

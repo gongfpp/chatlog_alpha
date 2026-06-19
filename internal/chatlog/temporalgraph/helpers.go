@@ -328,6 +328,7 @@ func decodeExtraction(raw string) (Extraction, error) {
 }
 
 func unmarshalExtraction(raw string) (Extraction, bool, error) {
+	raw = normalizeExtractionJSON(raw)
 	var wrapped struct {
 		Extraction Extraction `json:"extraction"`
 	}
@@ -342,6 +343,42 @@ func unmarshalExtraction(raw string) (Extraction, bool, error) {
 		return ext, true, nil
 	}
 	return Extraction{}, false, nil
+}
+
+func normalizeExtractionJSON(raw string) string {
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return raw
+	}
+	normalizeVerifiedValue(value)
+	normalized, err := json.Marshal(value)
+	if err != nil {
+		return raw
+	}
+	return string(normalized)
+}
+
+func normalizeVerifiedValue(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		if raw, ok := v["verified"]; ok {
+			switch b := raw.(type) {
+			case bool:
+				if b {
+					v["verified"] = "supported"
+				} else {
+					v["verified"] = "unsupported"
+				}
+			}
+		}
+		for _, child := range v {
+			normalizeVerifiedValue(child)
+		}
+	case []any:
+		for _, child := range v {
+			normalizeVerifiedValue(child)
+		}
+	}
 }
 
 func extractionHasContent(ext Extraction) bool {

@@ -3,9 +3,11 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -52,8 +54,26 @@ type Service struct {
 	hookLastEventAt string
 	hookSubscribers map[chan messagehook.Event]struct{}
 
-	statsCacheMu sync.RWMutex
-	statsCache   map[string]statsCacheEntry
+	statsCacheMu     sync.RWMutex
+	statsCache       map[string]statsCacheEntry
+	statsCacheHits   int64
+	statsCacheMisses int64
+
+	analyticsCache *analyticsCache
+
+	dashboardComparisonJobsMu sync.Mutex
+	dashboardComparisonJobs   map[string]struct{}
+
+	summaryCacheMu     sync.RWMutex
+	summaryCache       map[string]dashboardSummaryCacheEntry
+	summaryCacheHits   int64
+	summaryCacheMisses int64
+
+	summaryJobsMu         sync.Mutex
+	summaryJobs           map[string]*dashboardSummaryJob
+	summaryJobsByCacheKey map[string]string
+	summaryJobSeq         int64
+	summaryJobSem         chan struct{}
 
 	semantic *semantic.Manager
 	graph    *temporalgraph.Manager
@@ -66,6 +86,46 @@ type Service struct {
 type statsCacheEntry struct {
 	Payload   gin.H
 	ExpiresAt time.Time
+}
+
+type dashboardSummaryCacheEntry struct {
+	Summary  string
+	CachedAt time.Time
+}
+
+const (
+	dashboardSummaryStatusQueued    = "queued"
+	dashboardSummaryStatusRunning   = "running"
+	dashboardSummaryStatusCompleted = "completed"
+	dashboardSummaryStatusFailed    = "failed"
+	dashboardSummaryStatusCached    = "cached"
+
+	dashboardSummaryJobTTL     = 30 * time.Minute
+	dashboardSummaryJobMaxKeep = 100
+	dashboardSummaryCacheTTL   = 7 * 24 * time.Hour
+)
+
+type dashboardSummaryJob struct {
+	ID                   string
+	CacheKey             string
+	Status               string
+	BasePayload          gin.H
+	SummaryPayload       gin.H
+	SummaryTitle         string
+	Summary              string
+	SummaryError         string
+	SummaryErrorKind     string
+	SummaryErrorMessage  string
+	Diagnostics          gin.H
+	Model                string
+	PromptVersion        string
+	Timeout              time.Duration
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	StartedAt            time.Time
+	FinishedAt           time.Time
+	PersistentCacheHit   bool
+	PersistentCacheWrite bool
 }
 
 type Config interface {
@@ -109,14 +169,24 @@ func NewService(conf Config, db *database.Service) *Service {
 	)
 
 	s := &Service{
-		conf:             conf,
-		db:               db,
-		router:           router,
-		md5PathCache:     make(map[string]string),
-		snsMediaKeyCache: make(map[string]string),
-		hookEvents:       make([]messagehook.Event, 0, 200),
-		hookSubscribers:  map[chan messagehook.Event]struct{}{},
-		statsCache:       map[string]statsCacheEntry{},
+		conf:                    conf,
+		db:                      db,
+		router:                  router,
+		md5PathCache:            make(map[string]string),
+		snsMediaKeyCache:        make(map[string]string),
+		hookEvents:              make([]messagehook.Event, 0, 200),
+		hookSubscribers:         map[chan messagehook.Event]struct{}{},
+		statsCache:              map[string]statsCacheEntry{},
+		summaryCache:            map[string]dashboardSummaryCacheEntry{},
+		summaryJobs:             map[string]*dashboardSummaryJob{},
+		summaryJobsByCacheKey:   map[string]string{},
+		summaryJobSem:           make(chan struct{}, 1),
+		dashboardComparisonJobs: map[string]struct{}{},
+	}
+	if analyticsCache, err := newAnalyticsCache(conf); err != nil {
+		log.Warn().Err(err).Msg("analytics cache init failed")
+	} else {
+		s.analyticsCache = analyticsCache
 	}
 	sem, err := semantic.NewManager(conf, db)
 	if err != nil {
@@ -180,6 +250,9 @@ func (s *Service) Stop() error {
 	}
 	if s.graph != nil {
 		_ = s.graph.Close()
+	}
+	if s.analyticsCache != nil {
+		_ = s.analyticsCache.Close()
 	}
 	s.stopSemanticIncrementalWatcher()
 
@@ -399,6 +472,7 @@ func (s *Service) getRecentHookEvents(limit int) []messagehook.Event {
 
 func (s *Service) getStatsCache(key string) (gin.H, bool) {
 	if strings.TrimSpace(key) == "" {
+		s.recordMemoryCacheAccess("stats", false)
 		return nil, false
 	}
 	now := time.Now()
@@ -406,8 +480,10 @@ func (s *Service) getStatsCache(key string) (gin.H, bool) {
 	entry, ok := s.statsCache[key]
 	s.statsCacheMu.RUnlock()
 	if !ok || now.After(entry.ExpiresAt) {
+		s.recordMemoryCacheAccess("stats", false)
 		return nil, false
 	}
+	s.recordMemoryCacheAccess("stats", true)
 	return cloneStatsPayload(entry.Payload), true
 }
 
@@ -431,6 +507,261 @@ func (s *Service) setStatsCache(key string, payload gin.H, ttl time.Duration) {
 	s.statsCache[key] = statsCacheEntry{
 		Payload:   cloneStatsPayload(payload),
 		ExpiresAt: expireAt,
+	}
+}
+
+func (s *Service) getDashboardSummaryCache(key string) (dashboardSummaryCacheEntry, bool) {
+	if strings.TrimSpace(key) == "" {
+		s.recordMemoryCacheAccess("summary", false)
+		return dashboardSummaryCacheEntry{}, false
+	}
+	s.summaryCacheMu.RLock()
+	entry, ok := s.summaryCache[key]
+	s.summaryCacheMu.RUnlock()
+	if !ok || strings.TrimSpace(entry.Summary) == "" {
+		s.recordMemoryCacheAccess("summary", false)
+		return dashboardSummaryCacheEntry{}, false
+	}
+	s.recordMemoryCacheAccess("summary", true)
+	return entry, true
+}
+
+func (s *Service) setDashboardSummaryCache(key, summary string) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(summary) == "" {
+		return
+	}
+	s.summaryCacheMu.Lock()
+	defer s.summaryCacheMu.Unlock()
+	if len(s.summaryCache) > 128 {
+		type cacheKeyTime struct {
+			Key string
+			At  time.Time
+		}
+		items := make([]cacheKeyTime, 0, len(s.summaryCache))
+		for k, item := range s.summaryCache {
+			items = append(items, cacheKeyTime{Key: k, At: item.CachedAt})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].At.Before(items[j].At) })
+		for i := 0; i < len(items)-96; i++ {
+			delete(s.summaryCache, items[i].Key)
+		}
+	}
+	s.summaryCache[key] = dashboardSummaryCacheEntry{
+		Summary:  summary,
+		CachedAt: time.Now(),
+	}
+}
+
+func (s *Service) registerDashboardSummaryJob(job *dashboardSummaryJob) (*dashboardSummaryJob, bool) {
+	if s == nil || job == nil {
+		return job, false
+	}
+	now := time.Now()
+	s.summaryJobsMu.Lock()
+	defer s.summaryJobsMu.Unlock()
+	if s.summaryJobs == nil {
+		s.summaryJobs = map[string]*dashboardSummaryJob{}
+	}
+	if s.summaryJobsByCacheKey == nil {
+		s.summaryJobsByCacheKey = map[string]string{}
+	}
+	s.cleanupDashboardSummaryJobsLocked(now)
+	if existingID := s.summaryJobsByCacheKey[job.CacheKey]; existingID != "" {
+		if existing := s.summaryJobs[existingID]; existing != nil && dashboardSummaryJobInFlight(existing.Status) {
+			return existing, true
+		}
+	}
+	if strings.TrimSpace(job.ID) == "" {
+		s.summaryJobSeq++
+		job.ID = fmt.Sprintf("summary-%d-%d", now.UnixNano(), s.summaryJobSeq)
+	}
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = now
+	}
+	if job.UpdatedAt.IsZero() {
+		job.UpdatedAt = now
+	}
+	if strings.TrimSpace(job.Status) == "" {
+		job.Status = dashboardSummaryStatusQueued
+	}
+	s.summaryJobs[job.ID] = job
+	if strings.TrimSpace(job.CacheKey) != "" && dashboardSummaryJobInFlight(job.Status) {
+		s.summaryJobsByCacheKey[job.CacheKey] = job.ID
+	}
+	return job, false
+}
+
+func (s *Service) getDashboardSummaryJob(id string) (*dashboardSummaryJob, bool) {
+	if s == nil || strings.TrimSpace(id) == "" {
+		return nil, false
+	}
+	s.summaryJobsMu.Lock()
+	defer s.summaryJobsMu.Unlock()
+	s.cleanupDashboardSummaryJobsLocked(time.Now())
+	job, ok := s.summaryJobs[id]
+	return job, ok
+}
+
+func (s *Service) updateDashboardSummaryJob(id string, update func(*dashboardSummaryJob)) {
+	if s == nil || strings.TrimSpace(id) == "" || update == nil {
+		return
+	}
+	s.summaryJobsMu.Lock()
+	defer s.summaryJobsMu.Unlock()
+	job := s.summaryJobs[id]
+	if job == nil {
+		return
+	}
+	prevStatus := job.Status
+	update(job)
+	job.UpdatedAt = time.Now()
+	if dashboardSummaryJobInFlight(prevStatus) && !dashboardSummaryJobInFlight(job.Status) {
+		if s.summaryJobsByCacheKey != nil && s.summaryJobsByCacheKey[job.CacheKey] == id {
+			delete(s.summaryJobsByCacheKey, job.CacheKey)
+		}
+	}
+	if dashboardSummaryJobInFlight(job.Status) && strings.TrimSpace(job.CacheKey) != "" {
+		if s.summaryJobsByCacheKey == nil {
+			s.summaryJobsByCacheKey = map[string]string{}
+		}
+		s.summaryJobsByCacheKey[job.CacheKey] = id
+	}
+}
+
+func (s *Service) cleanupDashboardSummaryJobsLocked(now time.Time) {
+	if s == nil || len(s.summaryJobs) == 0 {
+		return
+	}
+	type jobAge struct {
+		ID        string
+		UpdatedAt time.Time
+	}
+	items := make([]jobAge, 0, len(s.summaryJobs))
+	for id, job := range s.summaryJobs {
+		if job == nil {
+			delete(s.summaryJobs, id)
+			continue
+		}
+		if !dashboardSummaryJobInFlight(job.Status) && now.Sub(job.UpdatedAt) > dashboardSummaryJobTTL {
+			delete(s.summaryJobs, id)
+			if s.summaryJobsByCacheKey != nil && s.summaryJobsByCacheKey[job.CacheKey] == id {
+				delete(s.summaryJobsByCacheKey, job.CacheKey)
+			}
+			continue
+		}
+		items = append(items, jobAge{ID: id, UpdatedAt: job.UpdatedAt})
+	}
+	if len(s.summaryJobs) <= dashboardSummaryJobMaxKeep {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].UpdatedAt.Before(items[j].UpdatedAt) })
+	for _, item := range items {
+		if len(s.summaryJobs) <= dashboardSummaryJobMaxKeep {
+			break
+		}
+		job := s.summaryJobs[item.ID]
+		if job != nil && dashboardSummaryJobInFlight(job.Status) {
+			continue
+		}
+		delete(s.summaryJobs, item.ID)
+		if job != nil && s.summaryJobsByCacheKey != nil && s.summaryJobsByCacheKey[job.CacheKey] == item.ID {
+			delete(s.summaryJobsByCacheKey, job.CacheKey)
+		}
+	}
+}
+
+func (s *Service) clearDashboardSummaryJobHistory() int {
+	if s == nil {
+		return 0
+	}
+	s.summaryJobsMu.Lock()
+	defer s.summaryJobsMu.Unlock()
+	deleted := 0
+	for id, job := range s.summaryJobs {
+		if job != nil && dashboardSummaryJobInFlight(job.Status) {
+			continue
+		}
+		if job != nil && s.summaryJobsByCacheKey != nil && s.summaryJobsByCacheKey[job.CacheKey] == id {
+			delete(s.summaryJobsByCacheKey, job.CacheKey)
+		}
+		delete(s.summaryJobs, id)
+		deleted++
+	}
+	for key, id := range s.summaryJobsByCacheKey {
+		if _, ok := s.summaryJobs[id]; !ok {
+			delete(s.summaryJobsByCacheKey, key)
+		}
+	}
+	return deleted
+}
+
+func dashboardSummaryJobInFlight(status string) bool {
+	switch strings.TrimSpace(status) {
+	case dashboardSummaryStatusQueued, dashboardSummaryStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+func dashboardSummaryJobTerminal(status string) bool {
+	switch strings.TrimSpace(status) {
+	case dashboardSummaryStatusCompleted, dashboardSummaryStatusFailed, dashboardSummaryStatusCached:
+		return true
+	default:
+		return false
+	}
+}
+
+func dashboardSummaryJobResponse(job *dashboardSummaryJob) gin.H {
+	if job == nil {
+		return gin.H{}
+	}
+	payload := cloneStatsPayload(job.BasePayload)
+	if payload == nil {
+		payload = gin.H{}
+	}
+	payload["job_id"] = job.ID
+	payload["cache_key"] = job.CacheKey
+	payload["status"] = job.Status
+	payload["poll_after_ms"] = dashboardSummaryPollAfterMS(job.Status)
+	payload["summary"] = job.Summary
+	payload["summary_error"] = job.SummaryError
+	payload["summary_error_kind"] = job.SummaryErrorKind
+	payload["summary_error_message"] = job.SummaryErrorMessage
+	payload["summary_cached"] = job.Status == dashboardSummaryStatusCached || job.PersistentCacheHit
+	if job.FinishedAt.IsZero() {
+		payload["summary_cached_at"] = ""
+	} else {
+		payload["summary_cached_at"] = job.FinishedAt.Format(time.RFC3339)
+	}
+	payload["created_at"] = job.CreatedAt.Format(time.RFC3339)
+	payload["updated_at"] = job.UpdatedAt.Format(time.RFC3339)
+	if !job.StartedAt.IsZero() {
+		payload["started_at"] = job.StartedAt.Format(time.RFC3339)
+	}
+	if !job.FinishedAt.IsZero() {
+		payload["finished_at"] = job.FinishedAt.Format(time.RFC3339)
+	}
+	diagnostics := cloneStatsPayload(job.Diagnostics)
+	if diagnostics == nil {
+		diagnostics = gin.H{}
+	}
+	if !job.StartedAt.IsZero() && !job.FinishedAt.IsZero() {
+		diagnostics["duration_ms"] = job.FinishedAt.Sub(job.StartedAt).Milliseconds()
+	}
+	payload["diagnostics"] = diagnostics
+	return payload
+}
+
+func dashboardSummaryPollAfterMS(status string) int {
+	switch strings.TrimSpace(status) {
+	case dashboardSummaryStatusQueued:
+		return 1000
+	case dashboardSummaryStatusRunning:
+		return 1500
+	default:
+		return 0
 	}
 }
 

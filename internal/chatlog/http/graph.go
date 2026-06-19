@@ -154,23 +154,38 @@ func bindSingleOrBatch[T any](c *gin.Context, out *[]T) error {
 	return nil
 }
 
+type graphRebuildRequest struct {
+	Reset   bool     `json:"reset"`
+	Chat    string   `json:"chat"`
+	Chats   []string `json:"chats"`
+	Talker  string   `json:"talker"`
+	Talkers []string `json:"talkers"`
+}
+
+func graphRebuildTalkers(req graphRebuildRequest, queryChat, queryChats string) []string {
+	values := []string{req.Chat, req.Talker}
+	values = append(values, req.Chats...)
+	values = append(values, req.Talkers...)
+	values = append(values, queryChat, queryChats)
+	return temporalgraph.NormalizeTalkerScope(values)
+}
+
 func (s *Service) handleGraphRebuild(c *gin.Context) {
 	g := s.requireGraph(c)
 	if g == nil {
 		return
 	}
-	var req struct {
-		Reset bool `json:"reset"`
-	}
+	var req graphRebuildRequest
 	_ = c.ShouldBindJSON(&req)
 	if c.Query("reset") == "1" || c.Query("reset") == "true" {
 		req.Reset = true
 	}
-	if err := g.Rebuild(context.Background(), req.Reset); err != nil {
+	talkers := graphRebuildTalkers(req, c.Query("chat"), c.Query("chats"))
+	if err := g.RebuildScoped(context.Background(), req.Reset, talkers); err != nil {
 		errors.Err(c, err)
 		return
 	}
-	writeByFormat(c, gin.H{"ok": true, "accepted": true, "status": g.Status()}, c.Query("format"))
+	writeByFormat(c, gin.H{"ok": true, "accepted": true, "scoped": len(talkers) > 0, "scope_count": len(talkers), "talkers": talkers, "status": g.Status()}, c.Query("format"))
 }
 
 func (s *Service) handleGraphPause(c *gin.Context) {

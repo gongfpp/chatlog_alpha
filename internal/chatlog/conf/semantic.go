@@ -6,55 +6,64 @@ const (
 	ProviderOllama   = "ollama"
 	ProviderGLM      = "glm"
 	ProviderDeepSeek = "deepseek"
+	ProviderCustom   = "custom"
 
-	DefaultOllamaBaseURL      = "http://127.0.0.1:11434"
-	DefaultOllamaEmbedding    = "qwen3-embedding:8b"
-	DefaultOllamaRerank       = "dengcao/Qwen3-Reranker-8B:Q5_K_M"
-	DefaultOllamaChat         = "qwen3:8b"
-	DefaultOllamaEmbeddingDim = 4096
-	OllamaQwen3Embedding4BDim = 2560
-	DefaultGLMBaseURL         = "https://open.bigmodel.cn/api/paas/v4"
-	DefaultGLMEmbedding       = "embedding-3"
-	DefaultGLMRerank          = "rerank"
-	DefaultGLMChat            = "glm-5.1"
-	DefaultGLMEmbeddingDim    = 2048
-	DefaultDeepSeekBaseURL    = "https://api.deepseek.com"
-	DefaultDeepSeekChat       = "deepseek-chat"
-	DefaultSemanticRecallK    = 80
-	DefaultSemanticTopN       = 20
-	DefaultSemanticThreshold  = 0.55
-	DefaultSemanticWorkers    = 1
-	DefaultSemanticMaxTokens  = 4096
-	DefaultSemanticTemp       = 0.3
+	DefaultOllamaBaseURL                 = "http://127.0.0.1:11434"
+	DefaultOllamaEmbedding               = "qwen3-embedding:8b"
+	DefaultOllamaRerank                  = ""
+	DefaultOllamaChat                    = "qwen3:8b"
+	DefaultOllamaEmbeddingDim            = 4096
+	OllamaQwen3Embedding4BDim            = 2560
+	DefaultGLMBaseURL                    = "https://open.bigmodel.cn/api/paas/v4"
+	DefaultGLMEmbedding                  = "embedding-3"
+	DefaultGLMRerank                     = "rerank"
+	DefaultGLMChat                       = "glm-5.1"
+	DefaultGLMEmbeddingDim               = 2048
+	DefaultDeepSeekBaseURL               = "https://api.deepseek.com"
+	DefaultDeepSeekChat                  = "deepseek-chat"
+	DefaultCustomChatModel               = "custom-chat-model"
+	DefaultSemanticRecallK               = 80
+	DefaultSemanticTopN                  = 20
+	DefaultSemanticThreshold             = 0.55
+	DefaultSemanticWorkers               = 1
+	DefaultSemanticMaxTokens             = 4096
+	DefaultSemanticTemp                  = 0.3
+	DefaultSemanticScopeTopGroups        = 50
+	DefaultSemanticSummaryTimeoutSeconds = 60
 )
 
 type SemanticConfig struct {
-	Enabled             bool    `mapstructure:"enabled" json:"enabled"`
-	APIKey              string  `mapstructure:"api_key" json:"api_key"`
-	BaseURL             string  `mapstructure:"base_url" json:"base_url"`
-	OllamaBaseURL       string  `mapstructure:"ollama_base_url" json:"ollama_base_url"`
-	DeepSeekAPIKey      string  `mapstructure:"deepseek_api_key" json:"deepseek_api_key"`
-	DeepSeekBaseURL     string  `mapstructure:"deepseek_base_url" json:"deepseek_base_url"`
-	EmbeddingProvider   string  `mapstructure:"embedding_provider" json:"embedding_provider"`
-	RerankProvider      string  `mapstructure:"rerank_provider" json:"rerank_provider"`
-	ChatProvider        string  `mapstructure:"chat_provider" json:"chat_provider"`
-	EmbeddingModel      string  `mapstructure:"embedding_model" json:"embedding_model"`
-	RerankModel         string  `mapstructure:"rerank_model" json:"rerank_model"`
-	ChatModel           string  `mapstructure:"chat_model" json:"chat_model"`
-	ChatThinking        bool    `mapstructure:"chat_thinking" json:"chat_thinking"`
-	ChatMaxTokens       int     `mapstructure:"chat_max_tokens" json:"chat_max_tokens"`
-	ChatTemperature     float64 `mapstructure:"chat_temperature" json:"chat_temperature"`
-	EmbeddingDimension  int     `mapstructure:"embedding_dimension" json:"embedding_dimension"`
-	EnableRerank        bool    `mapstructure:"enable_rerank" json:"enable_rerank"`
-	EnableQA            bool    `mapstructure:"enable_qa" json:"enable_qa"`
-	EnableTopics        bool    `mapstructure:"enable_topics" json:"enable_topics"`
-	EnableProfiles      bool    `mapstructure:"enable_profiles" json:"enable_profiles"`
-	EnableLLMChunk      bool    `mapstructure:"enable_llm_chunk" json:"enable_llm_chunk"`
-	RealtimeIndex       bool    `mapstructure:"realtime_index" json:"realtime_index"`
-	IndexWorkers        int     `mapstructure:"index_workers" json:"index_workers"`
-	RecallK             int     `mapstructure:"recall_k" json:"recall_k"`
-	TopN                int     `mapstructure:"top_n" json:"top_n"`
-	SimilarityThreshold float64 `mapstructure:"similarity_threshold" json:"similarity_threshold"`
+	Enabled               bool    `mapstructure:"enabled" json:"enabled"`
+	APIKey                string  `mapstructure:"api_key" json:"api_key"`
+	BaseURL               string  `mapstructure:"base_url" json:"base_url"`
+	OllamaBaseURL         string  `mapstructure:"ollama_base_url" json:"ollama_base_url"`
+	DeepSeekAPIKey        string  `mapstructure:"deepseek_api_key" json:"deepseek_api_key"`
+	DeepSeekBaseURL       string  `mapstructure:"deepseek_base_url" json:"deepseek_base_url"`
+	CustomChatAPIKey      string  `mapstructure:"custom_chat_api_key" json:"custom_chat_api_key"`
+	CustomChatBaseURL     string  `mapstructure:"custom_chat_base_url" json:"custom_chat_base_url"`
+	EmbeddingProvider     string  `mapstructure:"embedding_provider" json:"embedding_provider"`
+	RerankProvider        string  `mapstructure:"rerank_provider" json:"rerank_provider"`
+	ChatProvider          string  `mapstructure:"chat_provider" json:"chat_provider"`
+	EmbeddingModel        string  `mapstructure:"embedding_model" json:"embedding_model"`
+	RerankModel           string  `mapstructure:"rerank_model" json:"rerank_model"`
+	ChatModel             string  `mapstructure:"chat_model" json:"chat_model"`
+	ChatThinking          bool    `mapstructure:"chat_thinking" json:"chat_thinking"`
+	ChatMaxTokens         int     `mapstructure:"chat_max_tokens" json:"chat_max_tokens"`
+	ChatTemperature       float64 `mapstructure:"chat_temperature" json:"chat_temperature"`
+	EmbeddingDimension    int     `mapstructure:"embedding_dimension" json:"embedding_dimension"`
+	EnableRerank          bool    `mapstructure:"enable_rerank" json:"enable_rerank"`
+	EnableQA              bool    `mapstructure:"enable_qa" json:"enable_qa"`
+	EnableTopics          bool    `mapstructure:"enable_topics" json:"enable_topics"`
+	EnableProfiles        bool    `mapstructure:"enable_profiles" json:"enable_profiles"`
+	EnableLLMChunk        bool    `mapstructure:"enable_llm_chunk" json:"enable_llm_chunk"`
+	SummaryUseLLMTopics   bool    `mapstructure:"summary_use_llm_topics" json:"summary_use_llm_topics"`
+	SummaryTimeoutSeconds int     `mapstructure:"summary_timeout_seconds" json:"summary_timeout_seconds"`
+	RealtimeIndex         bool    `mapstructure:"realtime_index" json:"realtime_index"`
+	IndexWorkers          int     `mapstructure:"index_workers" json:"index_workers"`
+	ScopeTopGroups        int     `mapstructure:"scope_top_groups" json:"scope_top_groups"`
+	RecallK               int     `mapstructure:"recall_k" json:"recall_k"`
+	TopN                  int     `mapstructure:"top_n" json:"top_n"`
+	SimilarityThreshold   float64 `mapstructure:"similarity_threshold" json:"similarity_threshold"`
 }
 
 func NormalizeSemanticConfig(in SemanticConfig) SemanticConfig {
@@ -72,6 +81,8 @@ func NormalizeSemanticConfig(in SemanticConfig) SemanticConfig {
 		out.DeepSeekBaseURL = DefaultDeepSeekBaseURL
 	}
 	out.DeepSeekAPIKey = strings.TrimSpace(out.DeepSeekAPIKey)
+	out.CustomChatBaseURL = strings.TrimSpace(out.CustomChatBaseURL)
+	out.CustomChatAPIKey = strings.TrimSpace(out.CustomChatAPIKey)
 	out.EmbeddingProvider = normalizeRetrievalProvider(out.EmbeddingProvider, ProviderOllama)
 	out.RerankProvider = normalizeRetrievalProvider(out.RerankProvider, ProviderOllama)
 	out.ChatProvider = normalizeProvider(out.ChatProvider, ProviderGLM)
@@ -98,6 +109,9 @@ func NormalizeSemanticConfig(in SemanticConfig) SemanticConfig {
 	}
 	if out.ChatProvider == ProviderGLM && (out.ChatModel == "" || out.ChatModel == DefaultDeepSeekChat || out.ChatModel == DefaultOllamaChat) {
 		out.ChatModel = DefaultGLMChat
+	}
+	if out.ChatProvider == ProviderCustom && out.ChatModel == "" {
+		out.ChatModel = DefaultCustomChatModel
 	}
 	if out.ChatMaxTokens <= 0 {
 		out.ChatMaxTokens = DefaultSemanticMaxTokens
@@ -135,6 +149,21 @@ func NormalizeSemanticConfig(in SemanticConfig) SemanticConfig {
 	if out.IndexWorkers > 32 {
 		out.IndexWorkers = 32
 	}
+	if out.ScopeTopGroups <= 0 {
+		out.ScopeTopGroups = DefaultSemanticScopeTopGroups
+	}
+	if out.ScopeTopGroups > 1000 {
+		out.ScopeTopGroups = 1000
+	}
+	if out.SummaryTimeoutSeconds <= 0 {
+		out.SummaryTimeoutSeconds = DefaultSemanticSummaryTimeoutSeconds
+	}
+	if out.SummaryTimeoutSeconds < 5 {
+		out.SummaryTimeoutSeconds = 5
+	}
+	if out.SummaryTimeoutSeconds > 120 {
+		out.SummaryTimeoutSeconds = 120
+	}
 	if out.TopN <= 0 {
 		out.TopN = DefaultSemanticTopN
 	}
@@ -166,6 +195,8 @@ func normalizeProvider(raw, fallback string) string {
 		return ProviderGLM
 	case ProviderDeepSeek:
 		return ProviderDeepSeek
+	case ProviderCustom:
+		return ProviderCustom
 	default:
 		return fallback
 	}
@@ -218,6 +249,8 @@ func SemanticChatReady(cfg SemanticConfig) bool {
 		return strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "" && strings.TrimSpace(cfg.ChatModel) != ""
 	case ProviderDeepSeek:
 		return strings.TrimSpace(cfg.DeepSeekBaseURL) != "" && strings.TrimSpace(cfg.DeepSeekAPIKey) != "" && strings.TrimSpace(cfg.ChatModel) != ""
+	case ProviderCustom:
+		return strings.TrimSpace(cfg.CustomChatBaseURL) != "" && strings.TrimSpace(cfg.ChatModel) != ""
 	default:
 		return false
 	}

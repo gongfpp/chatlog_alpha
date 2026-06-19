@@ -45,6 +45,7 @@ release/
 # local build/cache dirs
 .cache/
 .gocache/
+.gotelemetry/
 .gocache_local/
 .gomodcache/
 .gopath/
@@ -55,6 +56,11 @@ release/
 .turbo/
 .vite/
 node_modules/
+
+# Task center audit keeps committed screenshots under docs/assets; artifacts are transient.
+artifacts/task-center/screenshots/
+artifacts/task-center/playwright-report/
+artifacts/task-center/playwright-results/
 
 # temp/run files
 *.pid
@@ -88,6 +94,9 @@ semantic_index.db-*
 
 # Claude Code temp directories
 tmpclaude-*/
+
+# Local agent planning artifacts
+docs/superpowers/
 
 # Test files
 sns.md

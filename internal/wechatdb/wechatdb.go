@@ -7,9 +7,11 @@ import (
 	"github.com/fsnotify/fsnotify"
 	_ "github.com/mattn/go-sqlite3"
 
+	"github.com/sjzar/chatlog/internal/errors"
 	"github.com/sjzar/chatlog/internal/model"
 	"github.com/sjzar/chatlog/internal/wechatdb/datasource"
 	"github.com/sjzar/chatlog/internal/wechatdb/repository"
+	"github.com/sjzar/chatlog/internal/wechatdb/wcdbapi"
 )
 
 type DB struct {
@@ -72,6 +74,39 @@ func (w *DB) GetMessages(start, end time.Time, talker string, sender string, key
 	}
 
 	return messages, nil
+}
+
+type messageStatsSource interface {
+	GetMessageStats(ctx context.Context, start, end time.Time, talker string) (*wcdbapi.MessageStats, error)
+}
+
+type messageStatsBatchSource interface {
+	GetMessageStatsForTalkers(ctx context.Context, start, end time.Time, talkers []string) (map[string]*wcdbapi.MessageStats, error)
+}
+
+type dailyMessageCountsBatchSource interface {
+	GetDailyMessageCountsForTalkers(ctx context.Context, start, end time.Time, talkers []string) ([]wcdbapi.DailyMessageCount, error)
+}
+
+func (w *DB) GetMessageStats(start, end time.Time, talker string) (*wcdbapi.MessageStats, error) {
+	if ds, ok := w.ds.(messageStatsSource); ok {
+		return ds.GetMessageStats(context.Background(), start, end, talker)
+	}
+	return nil, errors.PlatformUnsupported(w.platform, w.version)
+}
+
+func (w *DB) GetMessageStatsForTalkers(start, end time.Time, talkers []string) (map[string]*wcdbapi.MessageStats, error) {
+	if ds, ok := w.ds.(messageStatsBatchSource); ok {
+		return ds.GetMessageStatsForTalkers(context.Background(), start, end, talkers)
+	}
+	return nil, errors.PlatformUnsupported(w.platform, w.version)
+}
+
+func (w *DB) GetDailyMessageCountsForTalkers(start, end time.Time, talkers []string) ([]wcdbapi.DailyMessageCount, error) {
+	if ds, ok := w.ds.(dailyMessageCountsBatchSource); ok {
+		return ds.GetDailyMessageCountsForTalkers(context.Background(), start, end, talkers)
+	}
+	return nil, errors.PlatformUnsupported(w.platform, w.version)
 }
 
 func (w *DB) GetMessage(talker string, seq int64) (*model.Message, error) {

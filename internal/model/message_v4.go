@@ -55,6 +55,7 @@ func (m *MessageV4) Wrap(talker string) *Message {
 		Talker:     talker,
 		IsChatRoom: strings.HasSuffix(talker, "@chatroom"),
 		Sender:     m.UserName,
+		SenderID:   m.UserName,
 		Type:       m.LocalType,
 		Contents:   make(map[string]interface{}),
 		Version:    WeChatV4,

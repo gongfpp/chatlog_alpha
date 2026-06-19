@@ -112,6 +112,7 @@ type Message struct {
 	TalkerName string                 `json:"talkerName"`         // 聊天对象名称
 	IsChatRoom bool                   `json:"isChatRoom"`         // 是否为群聊消息
 	Sender     string                 `json:"sender"`             // 发送人，微信 ID
+	SenderID   string                 `json:"senderId"`           // 发送人稳定 ID，保留原始账号标识
 	SenderName string                 `json:"senderName"`         // 发送人名称
 	IsSelf     bool                   `json:"isSelf"`             // 是否为自己发送的消息
 	Type       int64                  `json:"type"`               // 消息类型
@@ -227,10 +228,14 @@ func (m *Message) ParseMediaInfo(data string) error {
 				Type:       int64(msg.App.ReferMsg.Type),
 				Time:       time.Unix(msg.App.ReferMsg.CreateTime, 0),
 				Sender:     msg.App.ReferMsg.ChatUsr,
+				SenderID:   msg.App.ReferMsg.ChatUsr,
 				SenderName: msg.App.ReferMsg.DisplayName,
 			}
 			if subMsg.Sender == "" {
 				subMsg.Sender = msg.App.ReferMsg.FromUsr
+				if subMsg.SenderID == "" {
+					subMsg.SenderID = msg.App.ReferMsg.FromUsr
+				}
 			}
 			if err := subMsg.ParseMediaInfo(msg.App.ReferMsg.Content); err != nil {
 				break
@@ -241,6 +246,7 @@ func (m *Message) ParseMediaInfo(data string) error {
 			if msg.App.PatMsg != nil {
 				if len(msg.App.PatMsg.Records.Record) != 0 {
 					m.Sender = msg.App.PatMsg.Records.Record[0].FromUser
+					m.SenderID = msg.App.PatMsg.Records.Record[0].FromUser
 					m.Content = msg.App.PatMsg.Records.Record[0].Templete
 				}
 			}
