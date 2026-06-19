@@ -8,21 +8,19 @@
 
 - 对外版本：初始版本
 - Release tag：`v0.1.0-alpha.1`
-- 推荐下载：[`chatlog-alpha-initial-windows-amd64.exe`](https://github.com/waawei/chatlog_alpha/releases/download/v0.1.0-alpha.1/chatlog-alpha-initial-windows-amd64.exe)
+- 推荐下载：[`chatlog-alpha-initial-windows-x64.exe`](https://github.com/waawei/chatlog_alpha/releases/download/v0.1.0-alpha.1/chatlog-alpha-initial-windows-x64.exe)
 - Release 页面：<https://github.com/waawei/chatlog_alpha/releases/tag/v0.1.0-alpha.1>
 - 任务中心审计：[docs/task-center-final-audit.md](docs/task-center-final-audit.md)
 - GitHub 发布检查：[docs/GITHUB_PUBLISHING.md](docs/GITHUB_PUBLISHING.md)
 
-Release 中可能同时存在本地验收版和 CI 自动构建版：
+Release 下载选择：
 
-| 文件 | 支持级别 | 说明 |
-| --- | --- | --- |
-| `chatlog-alpha-initial-windows-amd64.exe` | 本地实机验收 | 推荐给普通 Windows 64 位用户下载；这是本轮本地完整验收过的版本。 |
-| `chatlog-windows-amd64.exe` | CI 构建 | GitHub Actions 自动构建产物，可用于对比验证。 |
-| `chatlog-windows-arm64.exe` | CI 构建，未实机验收 | Windows ARM64 自动构建产物；部分依赖 CGO 的能力可能受限。 |
-| `chatlog-darwin-amd64` | CI 构建，未实机验收 | macOS Intel 自动构建产物；未在真实 macOS 环境完成验收。 |
-| `chatlog-darwin-arm64` | CI 构建，未实机验收 | macOS Apple Silicon 自动构建产物；未在真实 macOS 环境完成验收。 |
-| `chatlog_*.zip` | CI 构建 | 对应平台的压缩包，通常包含二进制、`LICENSE` 和 `README.md`。 |
+| 你是什么电脑 | 下载哪个 |
+| --- | --- |
+| 普通 Windows 64 位电脑 | `chatlog-alpha-initial-windows-x64.exe` |
+| Windows ARM 电脑 | `chatlog-alpha-initial-windows-arm64.exe` |
+| Intel 芯片 macOS | `chatlog-alpha-initial-macos-intel.zip`，未实机验收 |
+| M1/M2/M3 macOS | `chatlog-alpha-initial-macos-apple-silicon.zip`，未实机验收 |
 
 ## 能做什么
 
@@ -53,13 +51,13 @@ Release 中可能同时存在本地验收版和 CI 自动构建版：
 从 Release 下载 Windows 本地验收版：
 
 ```text
-chatlog-alpha-initial-windows-amd64.exe
+chatlog-alpha-initial-windows-x64.exe
 ```
 
 建议放到一个固定目录，例如：
 
 ```text
-D:\tools\chatlog\chatlog-alpha-initial-windows-amd64.exe
+D:\tools\chatlog\chatlog-alpha-initial-windows-x64.exe
 ```
 
 ### 2. 启动 TUI
@@ -68,7 +66,7 @@ D:\tools\chatlog\chatlog-alpha-initial-windows-amd64.exe
 
 ```powershell
 cd D:\tools\chatlog
-.\chatlog-alpha-initial-windows-amd64.exe
+.\chatlog-alpha-initial-windows-x64.exe
 ```
 
 直接运行 exe 会进入终端 TUI 主界面。这个界面用于选择微信账号、获取密钥、解密数据、启动 HTTP 服务和修改配置。
@@ -76,7 +74,7 @@ cd D:\tools\chatlog
 常见流程：
 
 1. 保持微信客户端已登录。
-2. 启动 `chatlog-alpha-initial-windows-amd64.exe`。
+2. 启动 `chatlog-alpha-initial-windows-x64.exe`。
 3. 在 TUI 中确认当前微信账号和数据目录。
 4. 获取或手动设置数据库密钥。
 5. 如需查看图片/视频，获取或设置图片密钥。
@@ -96,7 +94,7 @@ cd D:\tools\chatlog
 
 ```powershell
 $env:CHATLOG_DIR = "D:\chatlog-config"
-.\chatlog-alpha-initial-windows-amd64.exe
+.\chatlog-alpha-initial-windows-x64.exe
 ```
 
 程序也会在已配置的数据目录中写入 `chatlog.json`，用于保存当前账号相关的部分配置。不要公开这些配置文件。
@@ -150,25 +148,25 @@ HTTP 服务启动后，浏览器打开首页。常用区域：
 列出支持的接口别名：
 
 ```powershell
-.\chatlog-alpha-initial-windows-amd64.exe http list
+.\chatlog-alpha-initial-windows-x64.exe http list
 ```
 
 调用历史消息接口：
 
 ```powershell
-.\chatlog-alpha-initial-windows-amd64.exe http call --endpoint history --query chat=<会话ID> --query limit=100 --query format=json
+.\chatlog-alpha-initial-windows-x64.exe http call --endpoint history --query chat=<会话ID> --query limit=100 --query format=json
 ```
 
 调用原始路径：
 
 ```powershell
-.\chatlog-alpha-initial-windows-amd64.exe http call --path /api/v1/tasks --query format=json
+.\chatlog-alpha-initial-windows-x64.exe http call --path /api/v1/tasks --query format=json
 ```
 
 指定服务地址：
 
 ```powershell
-.\chatlog-alpha-initial-windows-amd64.exe http --addr 127.0.0.1:5030 call --endpoint cache_status
+.\chatlog-alpha-initial-windows-x64.exe http --addr 127.0.0.1:5030 call --endpoint cache_status
 ```
 
 ## AI 配置

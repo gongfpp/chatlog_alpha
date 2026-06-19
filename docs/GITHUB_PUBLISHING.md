@@ -6,11 +6,11 @@
 
 - 对外版本：初始版本
 - Release tag：`v0.1.0-alpha.1`
-- 推荐资产：`chatlog-alpha-initial-windows-amd64.exe`
+- 推荐资产：`chatlog-alpha-initial-windows-x64.exe`
 - Release 页面：<https://github.com/waawei/chatlog_alpha/releases/tag/v0.1.0-alpha.1>
-- Windows amd64：本地实机验收版优先推荐。
+- 普通 Windows 64 位电脑：本地实机验收版优先推荐。
 - Windows arm64：CI 构建，未实机验收。
-- macOS amd64/arm64：CI 构建，未实机验收。
+- Intel 芯片 macOS / M1/M2/M3 macOS：CI 构建，未实机验收。
 
 ## 已验收能力
 
@@ -88,14 +88,12 @@
 
 Release 资产用于分发，不提交到 Git。
 
-| 文件 | 支持级别 | 说明 |
-| --- | --- | --- |
-| `chatlog-alpha-initial-windows-amd64.exe` | 本地实机验收 | 推荐普通 Windows 64 位用户下载。 |
-| `chatlog-windows-amd64.exe` | CI 构建 | GitHub Actions 自动构建产物，可用于对比验证。 |
-| `chatlog-windows-arm64.exe` | CI 构建，未实机验收 | Windows ARM64 自动构建产物；部分依赖 CGO 的能力可能受限。 |
-| `chatlog-darwin-amd64` | CI 构建，未实机验收 | macOS Intel 自动构建产物；未完成真实 macOS 验收。 |
-| `chatlog-darwin-arm64` | CI 构建，未实机验收 | macOS Apple Silicon 自动构建产物；未完成真实 macOS 验收。 |
-| `chatlog_*.zip` | CI 构建 | 对应平台压缩包，通常包含二进制、`LICENSE` 和 `README.md`。 |
+| 你是什么电脑 | 下载哪个 |
+| --- | --- |
+| 普通 Windows 64 位电脑 | `chatlog-alpha-initial-windows-x64.exe` |
+| Windows ARM 电脑 | `chatlog-alpha-initial-windows-arm64.exe` |
+| Intel 芯片 macOS | `chatlog-alpha-initial-macos-intel.zip`，未实机验收 |
+| M1/M2/M3 macOS | `chatlog-alpha-initial-macos-apple-silicon.zip`，未实机验收 |
 
 ## 发布流程
 
@@ -140,7 +138,7 @@ git push origin v0.1.0-alpha.1
 7. 将本地实机验收过的 Windows amd64 exe 额外上传为：
 
 ```text
-chatlog-alpha-initial-windows-amd64.exe
+chatlog-alpha-initial-windows-x64.exe
 ```
 
 8. 核对 Release 资产、README 下载链接和 macOS 支持级别说明。

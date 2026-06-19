@@ -16,7 +16,7 @@ env:
 
 jobs:
   build-macos:
-    name: Build macOS (amd64, arm64)
+    name: Build macOS (Intel, Apple Silicon)
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -27,38 +27,33 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build Binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            CGO_ENABLED=1 GOOS=darwin GOARCH="${arch}" \
-              go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=${GITHUB_REF_NAME}" \
-              -o "dist/chatlog-darwin-${arch}" .
-          done
-
-      - name: Package Archives
+      - name: Build and Package Binaries
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release
-          short_sha="${GITHUB_SHA::7}"
-          for arch in amd64 arm64; do
-            archive="release/chatlog_${short_sha}_darwin_${arch}.zip"
-            /usr/bin/zip -j "${archive}" "dist/chatlog-darwin-${arch}" LICENSE README.md
+
+          for target in "amd64:macos-intel" "arm64:macos-apple-silicon"; do
+            arch="${target%%:*}"
+            label="${target##*:}"
+            out_dir="dist/${label}"
+            mkdir -p "${out_dir}"
+
+            CGO_ENABLED=1 GOOS=darwin GOARCH="${arch}" \
+              go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=${GITHUB_REF_NAME}" \
+              -o "${out_dir}/chatlog" .
+
+            /usr/bin/zip -j "release/chatlog-alpha-initial-${label}.zip" "${out_dir}/chatlog" LICENSE README.md
           done
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
         with:
           name: release-macos
-          path: |
-            dist/chatlog-darwin-*
-            release/*.zip
+          path: release/*.zip
 
   build-windows:
-    name: Build Windows (amd64, arm64)
+    name: Build Windows (x64, ARM64)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -69,7 +64,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Setup MSYS2 (for CGO amd64)
+      - name: Setup MSYS2 (for CGO x64)
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -93,30 +88,20 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=$env:GITHUB_REF_NAME" -o "dist/chatlog-windows-amd64.exe" .
+          go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=$env:GITHUB_REF_NAME" -o "dist/chatlog-alpha-initial-windows-x64.exe" .
 
           # windows/arm64 uses a non-CGO build in CI; CGO-dependent media features may be limited.
           Remove-Item Env:CC -ErrorAction SilentlyContinue
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "arm64"
-          go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=$env:GITHUB_REF_NAME" -o "dist/chatlog-windows-arm64.exe" .
-
-      - name: Package Archives
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path release | Out-Null
-          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          Compress-Archive -Path dist/chatlog-windows-amd64.exe,LICENSE,README.md -DestinationPath "release/chatlog_${shortSha}_windows_amd64.zip" -Force
-          Compress-Archive -Path dist/chatlog-windows-arm64.exe,LICENSE,README.md -DestinationPath "release/chatlog_${shortSha}_windows_arm64.zip" -Force
+          go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=$env:GITHUB_REF_NAME" -o "dist/chatlog-alpha-initial-windows-arm64.exe" .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
         with:
           name: release-windows
-          path: |
-            dist/chatlog-windows-*.exe
-            release/*.zip
+          path: dist/*.exe
 
   publish:
     name: Publish Release Assets
@@ -137,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p publish
-          find release-assets -type f \( -name "*.zip" -o -name "*.exe" -o -name "chatlog-darwin-*" \) -exec cp {} publish/ \;
+          find release-assets -type f -exec cp {} publish/ \;
           ls -lah publish
 
       - name: Publish Release Assets
@@ -146,11 +131,12 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           name: "Chatlog Alpha 初始版本"
           body: |
-            Chatlog Alpha 初始版本自动构建产物。
+            Chatlog Alpha 初始版本构建产物。
 
-            - Windows amd64 推荐使用额外上传的本地实机验收版。
-            - macOS amd64/arm64 为 CI 构建，未实机验收。
-            - 构建来源：`${{ github.sha }}` / `${{ github.ref_name }}`。
+            - 普通 Windows 64 位电脑：chatlog-alpha-initial-windows-x64.exe
+            - Windows ARM 电脑：chatlog-alpha-initial-windows-arm64.exe
+            - Intel 芯片 macOS：chatlog-alpha-initial-macos-intel.zip，CI 构建，未实机验收。
+            - M1/M2/M3 macOS：chatlog-alpha-initial-macos-apple-silicon.zip，CI 构建，未实机验收。
           prerelease: true
           make_latest: false
           files: publish/*
