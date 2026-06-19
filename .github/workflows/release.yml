@@ -4,8 +4,12 @@ on:
   push:
     tags:
       - "v*"
-      - "fixed*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish"
+        required: true
+        default: "v0.1.0-alpha.1"
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -91,7 +95,7 @@ jobs:
           $env:GOARCH = "amd64"
           go build -trimpath -ldflags "-s -w -X github.com/sjzar/chatlog/pkg/version.Version=$env:GITHUB_REF_NAME" -o "dist/chatlog-windows-amd64.exe" .
 
-          # windows/arm64 在 CI 中使用非 cgo 构建，语音转 MP3 依赖 cgo，运行时会走提示性兜底。
+          # windows/arm64 uses a non-CGO build in CI; CGO-dependent media features may be limited.
           Remove-Item Env:CC -ErrorAction SilentlyContinue
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
@@ -136,12 +140,17 @@ jobs:
           find release-assets -type f \( -name "*.zip" -o -name "*.exe" -o -name "chatlog-darwin-*" \) -exec cp {} publish/ \;
           ls -lah publish
 
-      - name: Publish Latest Release
+      - name: Publish Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: "Latest Build"
-          body: "Auto build for `${{ github.sha }}` from `${{ github.ref_name }}`."
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: "Chatlog Alpha 初始版本"
+          body: |
+            Chatlog Alpha 初始版本自动构建产物。
+
+            - Windows amd64 推荐使用额外上传的本地实机验收版。
+            - macOS amd64/arm64 为 CI 构建，未实机验收。
+            - 构建来源：`${{ github.sha }}` / `${{ github.ref_name }}`。
           prerelease: true
           make_latest: false
           files: publish/*
