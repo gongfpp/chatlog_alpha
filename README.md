@@ -1,114 +1,204 @@
 # chatlog_alpha
 
-`chatlog_alpha` 是一个面向本地微信聊天数据的查询、分析和自动化接口工具。项目重点放在本地数据读取、HTTP API、MCP 接入、语义检索、时间知识图谱、任务中心观测和 Windows fixed 构建交付。
+`chatlog_alpha` 是一个本地微信聊天数据查询、分析和自动化接口工具。它面向需要在本机查看、检索、统计和审计微信 4.x 聊天数据的用户，也提供 HTTP API 与 MCP 接口，方便接入脚本、Agent 或其他本地工具。
 
-> 仅在你有权处理的数据上使用本项目。仓库不应提交微信数据库、媒体文件、解密密钥、API Key、本地缓存或构建产物。
+项目当前重点是 Windows 本地使用体验：数据读取、媒体解密、仪表盘、语义检索、时间知识图谱、任务中心和本地 fixed 构建交付。
 
-## 当前交付状态
+> 只处理你有权处理的数据。不要把微信数据库、解密密钥、媒体文件、API Key、本地缓存或构建产物提交到公开仓库。
 
-- 本地验收版本：`bin/chatlog-fixed58.exe`（Release 附件候选，不提交到 Git）。
-- 任务中心最终审计：通过，详见 [docs/task-center-final-audit.md](docs/task-center-final-audit.md)。
-- GitHub 发布检查：详见 [docs/GITHUB_PUBLISHING.md](docs/GITHUB_PUBLISHING.md)。
-- Playwright 截图证据：
-  - [desktop](docs/assets/task-center/task-center-desktop.png)
-  - [mobile](docs/assets/task-center/task-center-mobile.png)
+## 当前状态
 
-fixed58 主要完成任务中心收口：语义索引、时间知识图谱、摘要生成、缓存治理、统计/对比缓存、数据库观测均可在任务中心看到状态、失败原因、刷新入口、重试或清理入口，并通过后端审计测试和 desktop/mobile Playwright 页面审计验证。
+- 当前验收版本：`fixed58`
+- 推荐下载：[`chatlog-fixed58-windows-amd64.exe`](https://github.com/waawei/chatlog_alpha/releases/download/latest/chatlog-fixed58-windows-amd64.exe)
+- Release 页面：<https://github.com/waawei/chatlog_alpha/releases/tag/latest>
+- 任务中心最终审计：[docs/task-center-final-audit.md](docs/task-center-final-audit.md)
+- GitHub 发布检查：[docs/GITHUB_PUBLISHING.md](docs/GITHUB_PUBLISHING.md)
 
-## 功能概览
+Release 中可能同时存在 CI 自动构建版和本地验收版：
 
-- 本地聊天记录查询：提供历史记录、全局搜索、媒体代理等 HTTP 能力。
-- 语义能力：支持向量索引、语义搜索、RAG 问答、会话片段索引、实体索引和模型 preset。
-- 时间知识图谱：支持聊天消息、业务数据、外部事件的实体、关系、事件、事实和证据抽取。
-- 任务中心：通过 `/api/v1/tasks?format=json` 汇总后台任务状态、失败原因、建议操作和操作历史。
-- 缓存治理：支持统计缓存、摘要缓存、对比任务记录和持久缓存的状态查看与清理。
-- 数据库观测：记录慢查询、错误、扫描消息数和耗时，并提供观测记录清理接口。
-- MCP 接入：可作为 HTTP MCP Server 接入支持 MCP 的 Agent。
-- Windows fixed 构建：`scripts/build-fixed.ps1` 统一本地测试和 exe 打包流程。
+| 文件 | 建议用途 |
+| --- | --- |
+| `chatlog-fixed58-windows-amd64.exe` | 本地验收过的 Windows amd64 版本，优先给测试用户使用 |
+| `chatlog-windows-amd64.exe` | GitHub Actions 自动构建版本 |
+| `chatlog-windows-arm64.exe` | Windows arm64 自动构建版本，部分 CGO/语音能力可能有兜底限制 |
+| `chatlog_*.zip` | 对应平台的压缩包，包含二进制、LICENSE 和 README |
 
-## 快速开始
+## 能做什么
 
-### 环境要求
+- 读取本地微信聊天数据库，查看联系人、群聊、会话和历史消息。
+- 在浏览器里使用仪表盘、全局搜索、数据库查看器、朋友圈媒体代理和任务中心。
+- 解密图片、视频、文件、语音等媒体资源并通过本地 HTTP 服务访问。
+- 做语义索引、语义搜索、RAG 问答、主题摘要和联系人画像。
+- 构建时间知识图谱，查看实体、关系、事件、事实、证据链和时间线。
+- 统一查看后台任务状态、失败原因、刷新、重试、暂停、恢复和清理入口。
+- 通过 HTTP API 或 MCP 给脚本、Agent、Hermes 等工具调用。
 
-- Go，且启用 CGO。
-- 可用 C 编译器。Windows 下建议使用 `gcc` 或 `w64devkit`。
-- Node.js 仅用于静态 JS 检查和 Playwright 审计。
-- 如使用本地 AI 能力，可准备 Ollama 或兼容的 Chat/Embedding/Rerank provider。
+## 使用前提
 
-### 本地运行
+普通用户下载 exe 后不需要安装 Go、Node 或 GCC；但它不是完全无配置的消费级软件。要读取真实数据，通常需要：
 
-macOS / Linux:
+- 本机已经安装并登录微信。
+- 能访问当前微信账号的数据目录。
+- 能获取或配置数据库解密密钥 `data_key`。
+- 如需图片/视频解密，还需要图片密钥 `img_key` 或可扫描得到图片 XOR/AES key。
+- 如需语义索引、摘要、知识图谱和问答，需要 Ollama 本地模型，或 GLM/DeepSeek/自定义 Chat provider 的 API Key。
 
-```bash
-CGO_ENABLED=1 go run .
+没有密钥或数据目录时，程序仍可启动，但数据库、搜索、媒体和 AI 功能不会完整可用。
+
+## 第一次使用
+
+### 1. 下载
+
+从 Release 下载 Windows 本地验收版：
+
+```text
+chatlog-fixed58-windows-amd64.exe
 ```
 
-Windows PowerShell:
+建议放到一个固定目录，例如：
+
+```text
+D:\tools\chatlog\chatlog-fixed58-windows-amd64.exe
+```
+
+### 2. 启动 TUI
+
+用 PowerShell 运行：
 
 ```powershell
-$env:CGO_ENABLED = "1"
-go run .
+cd D:\tools\chatlog
+.\chatlog-fixed58-windows-amd64.exe
 ```
 
-默认 HTTP 地址为：
+直接运行 exe 会进入终端 TUI 主界面。这个界面用于选择微信账号、获取密钥、解密数据、启动 HTTP 服务和修改配置。
+
+常见流程：
+
+1. 保持微信客户端已登录。
+2. 启动 `chatlog-fixed58-windows-amd64.exe`。
+3. 在 TUI 中确认当前微信账号和数据目录。
+4. 获取或手动设置数据密钥。
+5. 如需查看图片/视频，获取或设置图片密钥。
+6. 执行“解密数据”。
+7. 执行“启动 HTTP 服务”。
+8. 浏览器打开 `http://127.0.0.1:5030/`。
+
+### 3. 配置位置
+
+默认配置目录：
+
+```text
+%USERPROFILE%\.chatlog
+```
+
+可以通过环境变量改到其他目录：
+
+```powershell
+$env:CHATLOG_DIR = "D:\chatlog-config"
+.\chatlog-fixed58-windows-amd64.exe
+```
+
+程序也会在已配置的数据目录中写入 `chatlog.json`，用于保存当前账号相关的部分配置。不要公开这些配置文件。
+
+## TUI 里怎么操作
+
+TUI 是启动和配置入口。常用菜单含义如下：
+
+| 操作 | 作用 |
+| --- | --- |
+| 获取图片密钥 | 扫描当前微信进程，尝试获取图片/媒体解密 key |
+| 重启并获取密钥 | 重启微信并重新扫描数据库密钥，适合当前 key 失效时使用 |
+| 解密数据 | 把微信数据库解密到工作目录，供本地服务读取 |
+| 启动 HTTP 服务 | 启动 Web 页面、HTTP API 和 MCP 服务 |
+| 设置 | 配置 HTTP 地址、数据密钥、图片密钥、数据目录和关键词触发器 |
+| 切换账号 | 在当前进程或历史账号之间切换 |
+
+默认 HTTP 地址是：
+
+```text
+127.0.0.1:5030
+```
+
+服务启动后访问：
 
 ```text
 http://127.0.0.1:5030/
 ```
 
-### Windows fixed 构建
+## Web 页面怎么用
+
+HTTP 服务启动后，浏览器打开首页。常用区域：
+
+- 仪表盘：看消息统计、趋势、群聊对比、热点摘要。
+- 消息检索：按会话、时间、关键词检索聊天记录。
+- 数据库查看器：查看数据库、表、SQL 查询结果。
+- 实验性语义能力：配置模型，构建向量索引，进行语义搜索和问答。
+- 时间知识图谱：构建和查询实体、关系、事件、事实和证据。
+- 任务中心：统一查看语义索引、图谱、摘要、缓存和数据库观测任务。
+- 关键词推送：配置关键词命中后的 MCP、POST、微信或 QQ 推送。
+
+任务中心入口已经在 fixed58 做过最终收口审计。desktop/mobile 截图证据：
+
+- [desktop](docs/assets/task-center/task-center-desktop.png)
+- [mobile](docs/assets/task-center/task-center-mobile.png)
+
+## HTTP CLI 怎么用
+
+`http` 子命令不是用来启动服务的，它用于调用已经启动的 HTTP 服务。
+
+列出支持的接口别名：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-fixed.ps1 -FixedNumber 58
+.\chatlog-fixed58-windows-amd64.exe http list
 ```
 
-脚本会先运行 `go test ./...`，再输出 `bin\chatlog-fixed58.exe`。`bin/` 已在 `.gitignore` 中忽略，exe 适合作为 GitHub Release 附件单独上传。
-
-常用参数：
+调用历史消息接口：
 
 ```powershell
-# 只检查将使用的工具链和输出路径
-powershell -ExecutionPolicy Bypass -File scripts\build-fixed.ps1 -DryRun
-
-# 指定 fixed 编号
-powershell -ExecutionPolicy Bypass -File scripts\build-fixed.ps1 -FixedNumber 58
-
-# 跳过测试，仅构建
-powershell -ExecutionPolicy Bypass -File scripts\build-fixed.ps1 -FixedNumber 58 -SkipTests
+.\chatlog-fixed58-windows-amd64.exe http call --endpoint history --query chat=<会话ID> --query limit=100 --query format=json
 ```
 
-## HTTP 与任务中心
+调用原始路径：
 
-列出 HTTP 接口：
-
-```bash
-chatlog http list
+```powershell
+.\chatlog-fixed58-windows-amd64.exe http call --path /api/v1/tasks --query format=json
 ```
 
-调用接口示例：
+指定服务地址：
 
-```bash
-chatlog http call --endpoint history --query chat=<会话ID> --query limit=100 --query format=json
+```powershell
+.\chatlog-fixed58-windows-amd64.exe http --addr 127.0.0.1:5030 call --endpoint cache_status
 ```
 
-任务中心接口：
+## AI 能力怎么配置
 
-```text
-GET /api/v1/tasks?format=json
+AI 能力分三类：
+
+- Embedding：构建语义向量索引。
+- Rerank：对检索结果做精排。
+- Chat：做摘要、问答、图谱抽取和解释。
+
+默认偏向本地 Ollama：
+
+| 类型 | 默认值 |
+| --- | --- |
+| Ollama 地址 | `http://127.0.0.1:11434` |
+| Embedding 模型 | `qwen3-embedding:8b` |
+| Chat 模型 | `qwen3:8b` |
+| 远程 Chat 可选项 | GLM、DeepSeek、自定义兼容接口 |
+
+使用本地 Ollama 时，先准备模型：
+
+```powershell
+ollama pull qwen3-embedding:8b
+ollama pull qwen3:8b
 ```
 
-任务中心覆盖的验收域包括：
+然后在 Web 页面进入“实验性语义能力”或“配置与索引管理”，确认 provider、模型名、Base URL 和 API Key。未配置 Chat API Key 时，向量索引和部分检索能力仍可用，但摘要、问答和图谱抽取会受限。
 
-- `semantic_index`：语义索引状态、重建、暂停、恢复、清理。
-- `temporal_graph`：时间知识图谱状态、重建、暂停、恢复、重置。
-- `dashboard_summary`：摘要任务状态、重试和任务记录清理。
-- `cache_governance`：内存缓存、摘要缓存、持久缓存状态和清理。
-- `analytics_cache` / `comparison_cache`：统计缓存与对比任务缓存状态和清理。
-- `database_observability`：数据库读写观测、慢查询和错误记录。
+## MCP 接入
 
-## MCP
-
-服务端点：
+HTTP 服务启动后，MCP 端点为：
 
 ```text
 ANY /mcp
@@ -117,7 +207,7 @@ ANY /sse
 ANY /message
 ```
 
-Hermes Agent 示例配置：
+Hermes Agent 示例：
 
 ```yaml
 mcp_servers:
@@ -133,41 +223,76 @@ mcp_servers:
 
 加载后，工具名通常以 `mcp_chatlog_` 前缀出现。
 
-## 开发与审计
+## 常见问题
+
+### 双击 exe 后不知道发生了什么
+
+建议从 PowerShell 启动。这个程序是终端 TUI，不是传统桌面窗口程序。
+
+### 浏览器打不开 `127.0.0.1:5030`
+
+先确认 TUI 里已经执行“启动 HTTP 服务”。`http` 子命令只会调用服务，不会启动服务。
+
+### 能启动但没有聊天数据
+
+检查数据目录和 `data_key`。如果微信进程没有被识别，可以在 TUI 的“设置”里手动填写数据目录和密钥。
+
+### 图片或视频打不开
+
+需要 `img_key` 或可扫描得到的媒体 key。先在 TUI 中执行“获取图片密钥”，并确认微信里曾经打开过对应媒体。
+
+### AI 问答或摘要不可用
+
+检查 Ollama 是否启动、模型是否已 pull，或者 GLM/DeepSeek API Key 是否已配置。任务中心会显示失败原因和可用操作。
+
+### Release exe 是否开箱即用
+
+exe 可以直接运行，不需要本机安装 Go。真实数据读取仍依赖本机微信数据、数据目录、密钥和可选 AI 模型配置。
+
+## 开发者使用
+
+需要 Go 1.24+、CGO 和可用 C 编译器。Windows 建议使用 `w64devkit` 或等价 GCC 工具链。
+
+本地运行：
+
+```powershell
+$env:CGO_ENABLED = "1"
+go run .
+```
 
 安装前端审计依赖：
 
-```bash
+```powershell
 npm install
 ```
 
-基础检查：
-
-```bash
-go test ./...
-npm run audit:static-js
-```
-
-任务中心页面审计：
-
-```bash
-npm run audit:task-center
-```
-
-如果已经手动启动服务，可指定地址：
+常用验证：
 
 ```powershell
-$env:TASK_CENTER_BASE_URL = "http://127.0.0.1:5030"
+go test ./...
+npm run audit:static-js
 npm run audit:task-center
 ```
 
-未设置 `TASK_CENTER_BASE_URL` 时，Playwright 配置会启动隔离测试服务。
+构建 Windows fixed 版本：
 
-## 仓库发布边界
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-fixed.ps1 -FixedNumber 58
+```
+
+构建产物输出到：
+
+```text
+bin\chatlog-fixed58.exe
+```
+
+`bin/` 已被 `.gitignore` 忽略，exe 应作为 Release asset 上传，不提交到 Git。
+
+## 发布边界
 
 建议提交：
 
-- Go 源码、测试、静态页面和构建脚本。
+- Go 源码、测试、静态页面和脚本。
 - `package.json`、`package-lock.json`、`playwright.config.js`、`tests/`。
 - `docs/` 文档和 `docs/assets/` 下的审计截图证据。
 
@@ -179,6 +304,8 @@ npm run audit:task-center
 - `.env`、本地配置、API Key、token、secret。
 - `.cache/`、`.gocache/`、`.gopath/`、`node_modules/`、Playwright 临时报告。
 
+更完整的发布检查见 [docs/GITHUB_PUBLISHING.md](docs/GITHUB_PUBLISHING.md)。
+
 ## 免责声明
 
-详见 [DISCLAIMER.md](DISCLAIMER.md)。
+本项目仅用于本地数据管理、研究和个人自动化。使用者需要自行确认数据来源、账号授权、平台规则和法律合规性。

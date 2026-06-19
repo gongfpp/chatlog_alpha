@@ -1,6 +1,11 @@
 name: Release
 
-on: [push]
+on:
+  push:
+    tags:
+      - "v*"
+      - "fixed*"
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
