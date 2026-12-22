@@ -11,6 +11,16 @@ const (
 	HookNotifyAll    = "all"
 )
 
+// 默认紧急度关键词（分隔符使用中文竖线 ｜ 或英文 |，解析时统一规范化）。
+const DefaultUrgencyKeywords = "紧急|urgent|urgent|asap|立即|立刻|马上|尽快|截止|deadline|blocker|事故|故障|宕机|线上"
+
+// 默认 @提及 正则（微信文本内使用 @nickname 表达提及；群聊内 @所有人 也视为强提醒）。
+const DefaultMentionPattern = `@([\p{Han}\p{L}\p{N}_.\-]{1,32}|所有人|all)`
+
+// 默认「关注发言人」白名单（空 = 不启用）；支持昵称、微信号或备注名，逗号/换行/分号分隔。
+// 例如："张三,李四|zhangsan"。
+const DefaultWatchedSenders = ""
+
 type MessageHook struct {
 	Keywords         string `mapstructure:"keywords" json:"keywords"`
 	NotifyMode       string `mapstructure:"notify_mode" json:"notify_mode"`
@@ -20,6 +30,19 @@ type MessageHook struct {
 	ForwardAll       bool   `mapstructure:"forward_all" json:"forward_all"`
 	ForwardContacts  string `mapstructure:"forward_contacts" json:"forward_contacts"`
 	ForwardChatRooms string `mapstructure:"forward_chatrooms" json:"forward_chatrooms"`
+
+	// 重要性识别：@提及检测开关（默认开启）。
+	MentionEnabled bool `mapstructure:"mention_enabled" json:"mention_enabled"`
+	// 自定义 @提及 正则；留空则使用 DefaultMentionPattern。
+	MentionPattern string `mapstructure:"mention_pattern" json:"mention_pattern"`
+	// 关注发言人白名单；留空表示不启用发言人过滤。
+	WatchedSenders string `mapstructure:"watched_senders" json:"watched_senders"`
+	// 紧急度关键词（分隔符支持 | ｜ , ; 换行）；命中即判为「紧急」。
+	UrgencyKeywords string `mapstructure:"urgency_keywords" json:"urgency_keywords"`
+	// 额外紧急度正则；留空则不启用正则判断。
+	UrgencyRegex string `mapstructure:"urgency_regex" json:"urgency_regex"`
+	// 是否仅保留重要及以上的事件进入 digest（默认 true）。
+	DigestIncludeNormal bool `mapstructure:"digest_include_normal" json:"digest_include_normal"`
 }
 
 type HookNotifyTargets struct {

@@ -85,6 +85,14 @@ func (s *Service) initBaseRouter() {
 	s.router.GET("/api/v1/hook/hermes/qq", s.handleHookHermesQQGet)
 	s.router.POST("/api/v1/hook/hermes/qq", s.handleHookHermesQQSet)
 	s.router.GET("/api/v1/hook/stream", s.handleHookStream)
+
+	// 摘要（重要性分类 & 定时/阈值聚合）
+	s.router.GET("/api/v1/digest/config", s.handleDigestConfigGet)
+	s.router.POST("/api/v1/digest/config", s.handleDigestConfigSet)
+	s.router.GET("/api/v1/digest/status", s.handleDigestStatus)
+	s.router.GET("/api/v1/digests", s.handleDigestList)
+	s.router.POST("/api/v1/digests/generate", s.handleDigestGenerate)
+	s.router.GET("/api/v1/digest/stream", s.handleDigestStream)
 	s.router.GET("/api/v1/tasks", s.handleTaskCenterStatus)
 	s.router.GET("/api/v1/db/observability", s.handleDatabaseObservability)
 	s.router.POST("/api/v1/db/observability/clear", s.handleDatabaseObservabilityClear)
@@ -769,6 +777,11 @@ func (s *Service) handleHookConfigGet(c *gin.Context) {
 		"forward_all":       cfg.ForwardAll,
 		"forward_contacts":  strings.TrimSpace(cfg.ForwardContacts),
 		"forward_chatrooms": strings.TrimSpace(cfg.ForwardChatRooms),
+		"mention_enabled":   cfg.MentionEnabled,
+		"mention_pattern":   cfg.MentionPattern,
+		"watched_senders":   strings.TrimSpace(cfg.WatchedSenders),
+		"urgency_keywords":  strings.TrimSpace(cfg.UrgencyKeywords),
+		"urgency_regex":     strings.TrimSpace(cfg.UrgencyRegex),
 	}, c.Query("format"))
 }
 
@@ -781,6 +794,11 @@ type hookConfigReq struct {
 	ForwardAll       bool   `json:"forward_all"`
 	ForwardContacts  string `json:"forward_contacts"`
 	ForwardChatRooms string `json:"forward_chatrooms"`
+	MentionEnabled   bool   `json:"mention_enabled"`
+	MentionPattern   string `json:"mention_pattern"`
+	WatchedSenders   string `json:"watched_senders"`
+	UrgencyKeywords  string `json:"urgency_keywords"`
+	UrgencyRegex     string `json:"urgency_regex"`
 }
 
 func (s *Service) handleHookConfigSet(c *gin.Context) {
@@ -843,6 +861,14 @@ func (s *Service) handleHookConfigSet(c *gin.Context) {
 	s.conf.SetHookForwardAll(req.ForwardAll)
 	s.conf.SetHookForwardContacts(forwardContacts)
 	s.conf.SetHookForwardChatRooms(forwardChatRooms)
+	s.conf.SetHookMentionEnabled(req.MentionEnabled)
+	s.conf.SetHookMentionPattern(req.MentionPattern)
+	s.conf.SetHookWatchedSenders(strings.TrimSpace(req.WatchedSenders))
+	s.conf.SetHookUrgencyKeywords(strings.TrimSpace(req.UrgencyKeywords))
+	s.conf.SetHookUrgencyRegex(strings.TrimSpace(req.UrgencyRegex))
+	if s.db != nil {
+		s.db.RefreshMessageHookClassifier()
+	}
 	s.handleHookConfigGet(c)
 }
 

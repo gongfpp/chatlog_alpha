@@ -16,9 +16,10 @@ import (
 )
 
 type routeTestConfig struct {
-	semantic conf.SemanticConfig
-	workDir  string
-	dataDir  string
+	semantic  conf.SemanticConfig
+	workDir   string
+	dataDir   string
+	digestCfg *conf.DigestConfig
 }
 
 func (c *routeTestConfig) GetHTTPAddr() string                     { return "" }
@@ -39,9 +40,24 @@ func (c *routeTestConfig) SetHookAfterCount(n int)                 {}
 func (c *routeTestConfig) SetHookForwardAll(enabled bool)          {}
 func (c *routeTestConfig) SetHookForwardContacts(raw string)       {}
 func (c *routeTestConfig) SetHookForwardChatRooms(raw string)      {}
+func (c *routeTestConfig) SetHookMentionEnabled(enabled bool)      {}
+func (c *routeTestConfig) SetHookMentionPattern(raw string)        {}
+func (c *routeTestConfig) SetHookWatchedSenders(raw string)        {}
+func (c *routeTestConfig) SetHookUrgencyKeywords(raw string)       {}
+func (c *routeTestConfig) SetHookUrgencyRegex(raw string)          {}
 func (c *routeTestConfig) GetSemanticConfig() *conf.SemanticConfig { return &c.semantic }
 func (c *routeTestConfig) SetSemanticConfig(cfg conf.SemanticConfig) {
 	c.semantic = cfg
+}
+func (c *routeTestConfig) GetDigestConfig() conf.DigestConfig {
+	if c.digestCfg != nil {
+		return conf.NormalizeDigestConfig(*c.digestCfg)
+	}
+	return conf.DefaultDigestConfig()
+}
+func (c *routeTestConfig) SetDigestConfig(cfg conf.DigestConfig) {
+	normalized := conf.NormalizeDigestConfig(cfg)
+	c.digestCfg = &normalized
 }
 
 func TestSemanticOllamaHealthRouteReportsUnavailableManager(t *testing.T) {

@@ -61,6 +61,12 @@ type Context struct {
 	HookForwardAll       bool
 	HookForwardContacts  string
 	HookForwardChatRooms string
+	HookMentionEnabled   bool
+	HookMentionPattern   string
+	HookWatchedSenders   string
+	HookUrgencyKeywords  string
+	HookUrgencyRegex     string
+	Digest               conf.DigestConfig
 	Semantic             conf.SemanticConfig
 
 	// 当前选中的微信实例
@@ -254,6 +260,11 @@ func (c *Context) GetMessageHook() *conf.MessageHook {
 		ForwardAll:       c.HookForwardAll,
 		ForwardContacts:  c.HookForwardContacts,
 		ForwardChatRooms: c.HookForwardChatRooms,
+		MentionEnabled:   c.HookMentionEnabled,
+		MentionPattern:   c.HookMentionPattern,
+		WatchedSenders:   c.HookWatchedSenders,
+		UrgencyKeywords:  c.HookUrgencyKeywords,
+		UrgencyRegex:     c.HookUrgencyRegex,
 	}
 }
 
@@ -443,6 +454,61 @@ func (c *Context) SetHookForwardChatRooms(raw string) {
 		return
 	}
 	c.HookForwardChatRooms = raw
+	c.UpdateConfig()
+}
+
+func (c *Context) SetHookMentionEnabled(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HookMentionEnabled = enabled
+	c.UpdateConfig()
+}
+
+func (c *Context) SetHookMentionPattern(raw string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HookMentionPattern = strings.TrimSpace(raw)
+	c.UpdateConfig()
+}
+
+func (c *Context) SetHookWatchedSenders(raw string) {
+	raw = strings.TrimSpace(raw)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HookWatchedSenders = raw
+	c.UpdateConfig()
+}
+
+func (c *Context) SetHookUrgencyKeywords(raw string) {
+	raw = strings.TrimSpace(raw)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HookUrgencyKeywords = raw
+	c.UpdateConfig()
+}
+
+func (c *Context) SetHookUrgencyRegex(raw string) {
+	raw = strings.TrimSpace(raw)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HookUrgencyRegex = raw
+	c.UpdateConfig()
+}
+
+// GetDigestConfig 返回摘要配置；若未显式设置则回落到默认阈值。
+func (c *Context) GetDigestConfig() conf.DigestConfig {
+	c.mu.RLock()
+	cfg := c.Digest
+	c.mu.RUnlock()
+	return conf.NormalizeDigestConfig(cfg)
+}
+
+// SetDigestConfig 写入摘要配置（内部规范化阈值，但不修改 enabled 之外的状态）。
+func (c *Context) SetDigestConfig(cfg conf.DigestConfig) {
+	norm := conf.NormalizeDigestConfig(cfg)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Digest = norm
 	c.UpdateConfig()
 }
 

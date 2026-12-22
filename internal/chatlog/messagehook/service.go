@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/sjzar/chatlog/internal/chatlog/conf"
 	"github.com/sjzar/chatlog/internal/chatlog/hermespush"
+	"github.com/sjzar/chatlog/internal/chatlog/importance"
 	"github.com/sjzar/chatlog/internal/model"
 	"github.com/sjzar/chatlog/internal/wechatdb"
 )
@@ -65,6 +66,19 @@ type Event struct {
 	TriggerContent string           `json:"trigger_content"`
 	Context        []ContextMessage `json:"context"`
 	Deliveries     []DeliveryResult `json:"deliveries,omitempty"`
+
+	// 重要性识别结果：Level 与 conf.Importance* 常量对齐，0..3。
+	Importance       int             `json:"importance"`
+	ImportanceLabel  string          `json:"importance_label"`
+	MatchedRules     []MatchedRule   `json:"matched_rules,omitempty"`
+}
+
+// MatchedRule 记录一次规则命中详情，字段与 importance.Hit 保持一致以便对外统一。
+type MatchedRule struct {
+	Rule    string `json:"rule"`    // keyword / mention / sender / urgency_keyword / urgency_regex / forward_all / forward_chatroom / forward_contact
+	Label   string `json:"label"`   // 命中的具体词或对象
+	Level   int    `json:"level"`   // 0..3，与 conf.Importance* 常量对齐
+	Excerpt string `json:"excerpt,omitempty"`
 }
 
 type DeliveryResult struct {
@@ -81,6 +95,7 @@ type Service struct {
 	notify     func(Event)
 	seenSeq    map[string]int64
 	startAt    time.Time
+	classifier *importance.Classifier
 }
 
 func New(conf Config, db *wechatdb.DB, notify func(Event)) *Service {
@@ -92,6 +107,28 @@ func New(conf Config, db *wechatdb.DB, notify func(Event)) *Service {
 		seenSeq:    make(map[string]int64),
 		startAt:    time.Now(),
 	}
+}
+
+// rebuildClassifier 根据当前配置重建重要性分类器；配置变更后调用一次即可。
+func (s *Service) rebuildClassifier(cfg *conf.MessageHook) {
+	if cfg == nil {
+		s.classifier = nil
+		return
+	}
+	s.classifier = importance.New(importance.Config{
+		Keywords:        parseKeywords(cfg.Keywords),
+		MentionEnabled:  cfg.MentionEnabled,
+		MentionPattern:  cfg.MentionPattern,
+		WatchedSenders:  parseWatchedSenders(cfg.WatchedSenders),
+		UrgencyKeywords: parseUrgencyKeywords(cfg.UrgencyKeywords),
+		UrgencyRegex:    cfg.UrgencyRegex,
+		DefaultLevel:    importance.LevelLow,
+	})
+}
+
+// RefreshClassifier 强制在下一次扫描前重建分类器；配置变更（HTTP 接口）后调用。
+func (s *Service) RefreshClassifier() {
+	s.classifier = nil
 }
 
 func (s *Service) Run(ctx context.Context) {
@@ -114,10 +151,17 @@ func (s *Service) scanOnce() error {
 	if cfg == nil {
 		return nil
 	}
+	s.ensureClassifier(cfg)
 	keywords := parseKeywords(cfg.Keywords)
 	forwardContacts := parseTargetList(cfg.ForwardContacts)
 	forwardChatRooms := parseTargetList(cfg.ForwardChatRooms)
-	if len(keywords) == 0 && !cfg.ForwardAll && len(forwardContacts) == 0 && len(forwardChatRooms) == 0 {
+	// 只有完全没有配置任何规则时才跳过扫描：既没有关键词、也没有全量转发、
+	// 没有关注会话，同时重要性识别（@提及 / 关注发言人 / 紧急度）也全部关闭。
+	importanceEnabled := cfg.MentionEnabled ||
+		strings.TrimSpace(cfg.WatchedSenders) != "" ||
+		strings.TrimSpace(cfg.UrgencyKeywords) != "" ||
+		strings.TrimSpace(cfg.UrgencyRegex) != ""
+	if len(keywords) == 0 && !cfg.ForwardAll && len(forwardContacts) == 0 && len(forwardChatRooms) == 0 && !importanceEnabled {
 		return nil
 	}
 	sessions, err := s.db.GetSessions("", maxTalkerScan, 0)
@@ -132,6 +176,12 @@ func (s *Service) scanOnce() error {
 		_ = s.scanTalker(now, sess.UserName, keywords, forwardContacts, forwardChatRooms, cfg)
 	}
 	return nil
+}
+
+func (s *Service) ensureClassifier(cfg *conf.MessageHook) {
+	if s.classifier == nil {
+		s.rebuildClassifier(cfg)
+	}
 }
 
 func (s *Service) scanTalker(now time.Time, talker string, keywords []string, forwardContacts, forwardChatRooms map[string]struct{}, cfg *conf.MessageHook) error {
@@ -164,12 +214,16 @@ func (s *Service) scanTalker(now time.Time, talker string, keywords []string, fo
 		if content == "" {
 			continue
 		}
-		rules := s.matchRules(m, content, keywords, forwardContacts, forwardChatRooms, cfg.ForwardAll)
+		classified := s.classifyContent(m, content, cfg)
+		rules := s.matchRules(m, content, keywords, forwardContacts, forwardChatRooms, cfg.ForwardAll, classified)
 		if len(rules) == 0 {
 			continue
 		}
 		for _, rule := range rules {
 			evt := s.buildEvent(m, rule.RuleType, rule.RuleLabel, rule.Keyword, content, cfg)
+			evt.Importance = classified.Level
+			evt.ImportanceLabel = importance.LevelLabel(classified.Level)
+			evt.MatchedRules = classified.MatchedRules
 			evt = s.dispatch(cfg, evt, m)
 			if s.notify != nil {
 				s.notify(evt)
@@ -760,10 +814,14 @@ func mediaSuffix(mediaType string) string {
 	}
 }
 
-func (s *Service) matchRules(m *model.Message, content string, keywords []string, forwardContacts, forwardChatRooms map[string]struct{}, forwardAll bool) []matchedRule {
+func (s *Service) matchRules(m *model.Message, content string, keywords []string, forwardContacts, forwardChatRooms map[string]struct{}, forwardAll bool, classified classificationResult) []matchedRule {
 	out := make([]matchedRule, 0, 4)
-	if kw := matchKeyword(content, keywords); kw != "" {
-		out = append(out, matchedRule{RuleType: "keyword", RuleLabel: kw, Keyword: kw})
+	for _, hit := range classified.MatchedRules {
+		out = append(out, matchedRule{
+			RuleType:  hit.Rule,
+			RuleLabel: hit.Label,
+			Keyword:   hit.Label,
+		})
 	}
 	talker := strings.TrimSpace(m.Talker)
 	talkerName := strings.TrimSpace(m.TalkerName)
@@ -781,6 +839,35 @@ func (s *Service) matchRules(m *model.Message, content string, keywords []string
 		}
 	}
 	return dedupeRules(out)
+}
+
+// classificationResult 是 importance.Classifier 的包装结构，字段平铺到 Event 上。
+type classificationResult struct {
+	Level        int
+	Label        string
+	MatchedRules []MatchedRule
+}
+
+// classifyContent 使用当前 classifier 评估消息，产出 importance 等级与命中详情。
+// 分类器为 nil（未启用任何规则）时返回空结果。
+func (s *Service) classifyContent(m *model.Message, content string, cfg *conf.MessageHook) classificationResult {
+	if s.classifier == nil {
+		return classificationResult{}
+	}
+	senderName := m.SenderName
+	if strings.TrimSpace(senderName) == "" {
+		senderName = m.Sender
+	}
+	result := s.classifier.Classify(content, senderName, m.Sender)
+	rules := make([]MatchedRule, 0, len(result.Hits))
+	for _, h := range result.Hits {
+		rules = append(rules, MatchedRule{Rule: h.Rule, Label: h.Label, Level: int(h.Level), Excerpt: h.Excerpt})
+	}
+	return classificationResult{
+		Level:        result.Level,
+		Label:        result.Label,
+		MatchedRules: rules,
+	}
 }
 
 func parseTargetList(raw string) map[string]struct{} {
@@ -924,6 +1011,56 @@ func parseKeywords(raw string) []string {
 			continue
 		}
 		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
+}
+
+// parseWatchedSenders 将「关注发言人」原始字符串拆分为列表；分隔符同 forward_contacts。
+func parseWatchedSenders(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	replacer := strings.NewReplacer("\n", ",", "，", ",", ";", ",", "|", ",")
+	parts := strings.Split(replacer.Replace(raw), ",")
+	out := make([]string, 0, len(parts))
+	seen := map[string]struct{}{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		key := strings.ToLower(p)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// parseUrgencyKeywords 将紧急度关键词字符串拆分为列表；分隔符同 keywords。
+func parseUrgencyKeywords(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	replacer := strings.NewReplacer("|", "｜", "，", "｜", ",", "｜", ";", "｜", "\n", "｜")
+	parts := strings.Split(replacer.Replace(raw), "｜")
+	out := make([]string, 0, len(parts))
+	seen := map[string]struct{}{}
+	for _, p := range parts {
+		k := strings.TrimSpace(p)
+		if k == "" {
+			continue
+		}
+		key := strings.ToLower(k)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
 		out = append(out, k)
 	}
 	return out

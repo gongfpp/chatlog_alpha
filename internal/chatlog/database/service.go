@@ -363,6 +363,14 @@ func (s *Service) SetMessageHookNotifier(fn func(messagehook.Event)) {
 	s.notifier = fn
 }
 
+// RefreshMessageHookClassifier 强制 messagehook 服务在下次扫描前重建重要性分类器。
+// 配置变更（HTTP 接口）后应调用一次，以便新规则立即生效。
+func (s *Service) RefreshMessageHookClassifier() {
+	if s.hookSvc != nil {
+		s.hookSvc.RefreshClassifier()
+	}
+}
+
 func (s *Service) emitHookEvent(evt messagehook.Event) {
 	s.notifierMu.RLock()
 	defer s.notifierMu.RUnlock()

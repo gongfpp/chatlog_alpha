@@ -18,6 +18,7 @@ import (
 
 	"github.com/sjzar/chatlog/internal/chatlog/conf"
 	"github.com/sjzar/chatlog/internal/chatlog/database"
+	"github.com/sjzar/chatlog/internal/chatlog/digest"
 	"github.com/sjzar/chatlog/internal/chatlog/messagehook"
 	"github.com/sjzar/chatlog/internal/chatlog/semantic"
 	"github.com/sjzar/chatlog/internal/chatlog/temporalgraph"
@@ -77,10 +78,13 @@ type Service struct {
 
 	semantic *semantic.Manager
 	graph    *temporalgraph.Manager
+	digest   *digest.Service
 
 	semanticWatchMu      sync.Mutex
 	semanticWatchCancel  context.CancelFunc
 	semanticLastSessionN int
+
+	digestCancel context.CancelFunc
 }
 
 type statsCacheEntry struct {
@@ -147,8 +151,15 @@ type Config interface {
 	SetHookForwardAll(enabled bool)
 	SetHookForwardContacts(raw string)
 	SetHookForwardChatRooms(raw string)
+	SetHookMentionEnabled(enabled bool)
+	SetHookMentionPattern(raw string)
+	SetHookWatchedSenders(raw string)
+	SetHookUrgencyKeywords(raw string)
+	SetHookUrgencyRegex(raw string)
 	GetSemanticConfig() *conf.SemanticConfig
 	SetSemanticConfig(cfg conf.SemanticConfig)
+	GetDigestConfig() conf.DigestConfig
+	SetDigestConfig(cfg conf.DigestConfig)
 }
 
 func NewService(conf Config, db *database.Service) *Service {
@@ -203,6 +214,12 @@ func NewService(conf Config, db *database.Service) *Service {
 	s.loadHookEventsFromDisk()
 	s.db.SetMessageHookNotifier(s.pushMessageHookEvent)
 
+	s.digest = digest.New(conf)
+	s.digest.SetNotifier(func(d digest.Digest) {
+		// 目前仅记录；后续可扩展为 SSE/MCP 通知。
+		log.Info().Str("id", d.ID).Int("events", d.EventCount).Msg("digest generated (http)")
+	})
+
 	s.initMCPServer()
 	s.initRouter()
 	return s
@@ -222,6 +239,7 @@ func (s *Service) Start() error {
 		}
 	}()
 	s.startSemanticIncrementalWatcher()
+	s.startDigestService()
 
 	log.Info().Msg("Starting HTTP server on " + s.conf.GetHTTPAddr())
 
@@ -235,9 +253,31 @@ func (s *Service) ListenAndServe() error {
 		Handler: s.router,
 	}
 	s.startSemanticIncrementalWatcher()
+	s.startDigestService()
 
 	log.Info().Msg("Starting HTTP server on " + s.conf.GetHTTPAddr())
 	return s.server.ListenAndServe()
+}
+
+// startDigestService 启动定时/阈值摘要服务；重复调用是幂等的。
+func (s *Service) startDigestService() {
+	if s.digest == nil {
+		return
+	}
+	if !s.conf.GetDigestConfig().Enabled {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.digestCancel = cancel
+	go s.digest.Run(ctx)
+	log.Info().Msg("digest service started")
+}
+
+func (s *Service) stopDigestService() {
+	if s.digestCancel != nil {
+		s.digestCancel()
+		s.digestCancel = nil
+	}
 }
 
 func (s *Service) Stop() error {
@@ -255,6 +295,7 @@ func (s *Service) Stop() error {
 		_ = s.analyticsCache.Close()
 	}
 	s.stopSemanticIncrementalWatcher()
+	s.stopDigestService()
 
 	// 使用超时上下文优雅关闭
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -363,6 +404,7 @@ func (s *Service) pushMessageHookEvent(evt messagehook.Event) {
 	s.appendHookEvent(evt)
 	s.saveHookEventsToDisk()
 	s.broadcastHookEvent(evt)
+	s.feedDigestEvent(evt)
 	if eventHasDeliveryTarget(evt, "mcp") {
 		params := map[string]any{}
 		raw, err := json.Marshal(evt)
@@ -379,6 +421,40 @@ func (s *Service) pushMessageHookEvent(evt messagehook.Event) {
 		}
 		s.mcpServer.SendNotificationToAllClients("notifications/chatlog/keyword_hit", params)
 	}
+}
+
+// feedDigestEvent 将 hook 事件转发给 digest 服务，供后续定时/阈值摘要消费。
+func (s *Service) feedDigestEvent(evt messagehook.Event) {
+	if s.digest == nil {
+		return
+	}
+	de := digest.Event{
+		CreatedAt:      evt.CreatedAt,
+		RuleType:       evt.RuleType,
+		RuleLabel:      evt.RuleLabel,
+		Keyword:        evt.Keyword,
+		Talker:         evt.Talker,
+		TalkerName:     evt.TalkerName,
+		Sender:         evt.Sender,
+		SenderName:     evt.SenderName,
+		TriggerSeq:     evt.TriggerSeq,
+		TriggerTime:    evt.TriggerTime,
+		TriggerContent: evt.TriggerContent,
+		Importance:     evt.Importance,
+		ImportanceLabel: evt.ImportanceLabel,
+	}
+	if len(evt.MatchedRules) > 0 {
+		de.MatchedRules = make([]digest.RuleHit, 0, len(evt.MatchedRules))
+		for _, r := range evt.MatchedRules {
+			de.MatchedRules = append(de.MatchedRules, digest.RuleHit{
+				Rule:    r.Rule,
+				Label:   r.Label,
+				Level:   r.Level,
+				Excerpt: r.Excerpt,
+			})
+		}
+	}
+	s.digest.AddEvents(de)
 }
 
 func eventHasDeliveryTarget(evt messagehook.Event, target string) bool {

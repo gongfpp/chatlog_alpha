@@ -84,7 +84,14 @@ func (c *auditConfig) SetHookAfterCount(n int)                 {}
 func (c *auditConfig) SetHookForwardAll(enabled bool)          {}
 func (c *auditConfig) SetHookForwardContacts(raw string)       {}
 func (c *auditConfig) SetHookForwardChatRooms(raw string)      {}
+func (c *auditConfig) SetHookMentionEnabled(enabled bool)      {}
+func (c *auditConfig) SetHookMentionPattern(raw string)        {}
+func (c *auditConfig) SetHookWatchedSenders(raw string)        {}
+func (c *auditConfig) SetHookUrgencyKeywords(raw string)       {}
+func (c *auditConfig) SetHookUrgencyRegex(raw string)          {}
 func (c *auditConfig) GetSemanticConfig() *conf.SemanticConfig { return &c.semantic }
 func (c *auditConfig) SetSemanticConfig(cfg conf.SemanticConfig) {
 	c.semantic = cfg
 }
+func (c *auditConfig) GetDigestConfig() conf.DigestConfig { return conf.DefaultDigestConfig() }
+func (c *auditConfig) SetDigestConfig(cfg conf.DigestConfig) {}

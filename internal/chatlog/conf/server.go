@@ -22,6 +22,7 @@ type ServerConfig struct {
 	SaveDecryptedMedia  bool            `mapstructure:"save_decrypted_media"`
 	MessageHook         *MessageHook    `mapstructure:"message_hook"`
 	Semantic            *SemanticConfig `mapstructure:"semantic"`
+	Digest              *DigestConfig   `mapstructure:"digest"`
 }
 
 var ServerDefaults = map[string]any{
@@ -74,10 +75,25 @@ func (c *ServerConfig) GetHTTPAddr() string {
 func (c *ServerConfig) GetMessageHook() *MessageHook {
 	if c.MessageHook == nil {
 		c.MessageHook = &MessageHook{
-			NotifyMode:  HookNotifyMCP,
-			BeforeCount: 5,
-			AfterCount:  5,
+			NotifyMode:      HookNotifyMCP,
+			BeforeCount:     5,
+			AfterCount:      5,
+			MentionEnabled:  true,
+			MentionPattern:  DefaultMentionPattern,
+			WatchedSenders:  DefaultWatchedSenders,
+			UrgencyKeywords: DefaultUrgencyKeywords,
+			DigestIncludeNormal: false,
 		}
+	}
+	// 补齐默认值（不覆盖用户已显式设置的项）。
+	if c.MessageHook.MentionPattern == "" {
+		c.MessageHook.MentionPattern = DefaultMentionPattern
+	}
+	if c.MessageHook.UrgencyKeywords == "" {
+		c.MessageHook.UrgencyKeywords = DefaultUrgencyKeywords
+	}
+	if c.MessageHook.WatchedSenders == "" {
+		c.MessageHook.WatchedSenders = DefaultWatchedSenders
 	}
 	return c.MessageHook
 }
@@ -179,3 +195,57 @@ func (c *ServerConfig) SetHookForwardChatRooms(raw string) {
 	cfg := c.GetMessageHook()
 	cfg.ForwardChatRooms = strings.TrimSpace(raw)
 }
+
+func (c *ServerConfig) SetHookMentionEnabled(enabled bool) {
+	cfg := c.GetMessageHook()
+	cfg.MentionEnabled = enabled
+}
+
+func (c *ServerConfig) SetHookMentionPattern(raw string) {
+	cfg := c.GetMessageHook()
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		p = DefaultMentionPattern
+	}
+	cfg.MentionPattern = p
+}
+
+func (c *ServerConfig) SetHookWatchedSenders(raw string) {
+	cfg := c.GetMessageHook()
+	cfg.WatchedSenders = strings.TrimSpace(raw)
+}
+
+func (c *ServerConfig) SetHookUrgencyKeywords(raw string) {
+	cfg := c.GetMessageHook()
+	cfg.UrgencyKeywords = strings.TrimSpace(raw)
+}
+
+func (c *ServerConfig) SetHookUrgencyRegex(raw string) {
+	cfg := c.GetMessageHook()
+	cfg.UrgencyRegex = strings.TrimSpace(raw)
+}
+
+func (c *ServerConfig) SetHookDigestIncludeNormal(v bool) {
+	cfg := c.GetMessageHook()
+	cfg.DigestIncludeNormal = v
+}
+
+// GetDigestConfig 返回 Digest 配置；若为空则返回启用默认阈值的配置。
+func (c *ServerConfig) GetDigestConfig() DigestConfig {
+	if c.Digest == nil {
+		d := DefaultDigestConfig()
+		c.Digest = &d
+	}
+	return NormalizeDigestConfig(*c.Digest)
+}
+
+// SetDigestConfig 写入 Digest 配置，内部先做阈值规范化。
+func (c *ServerConfig) SetDigestConfig(cfg DigestConfig) {
+	normalized := NormalizeDigestConfig(cfg)
+	if !normalized.Enabled && cfg.Enabled {
+		// 允许关闭；但保留默认阈值以便下次开启时无需重设。
+		normalized.Enabled = false
+	}
+	c.Digest = &normalized
+}
+
